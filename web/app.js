@@ -32,6 +32,7 @@
   const outsideTimeline = $('#outside-timeline'), outsideItems = $('.outside-items', outsideTimeline);
   const toastEl = $('#toast'), measureEl = $('#measure'), dlg = $('#item-dlg'), form = $('#item-form');
   const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
+  const modalOpen = () => !!$('dialog[open]');
 
   // ---------------------------------------------------------------- native bridge
   // In the app every call goes to Swift and returns a promise. Opened in a plain browser
@@ -54,6 +55,10 @@
         if (current !== null) localStorage.setItem(STORAGE_KEY + '-before-import', current);
         return true;
       }
+      case 'reset':
+        localStorage.setItem(STORAGE_KEY + '-before-reset', localStorage.getItem(STORAGE_KEY) ?? p.current);
+        localStorage.setItem(STORAGE_KEY, p.json);
+        return true;
       case 'open': window.open(p.url, '_blank', 'noopener'); return true;
       case 'confirm': return window.confirm(p.title + (p.message ? '\n\n' + p.message : ''));
       case 'alert': window.alert(p.title + (p.message ? '\n\n' + p.message : '')); return true;
@@ -98,11 +103,14 @@
   const undoStack = [];
   const redoStack = [];
 
-  const find = id => S.items.find(it => it.id === id);
-  const classOf = id => S.classes.find(c => c.id === id);
+  const classOf = id => C.activeClass(S, id);
+  const find = id => {
+    const it = S.items.find(item => item.id === id);
+    return it && classOf(it.classId) ? it : null;
+  };
   const snapshot = (withSettings = false, state = S) => JSON.stringify({ classes: state.classes, items: state.items, calendars: state.calendars,
     calendarUnmatched: state.calendarUnmatched, calendarSkipped: state.calendarSkipped, calendarTombstones: state.calendarTombstones,
-    settings: withSettings ? state.settings : undefined });
+    statsSince: state.statsSince, settings: withSettings ? state.settings : undefined });
   function restore(d) {
     S.classes = d.classes;
     S.items = d.items;
@@ -110,6 +118,7 @@
     S.calendarUnmatched = d.calendarUnmatched || [];
     S.calendarSkipped = d.calendarSkipped || [];
     S.calendarTombstones = d.calendarTombstones || [];
+    if (d.statsSince) S.statsSince = d.statsSince; else delete S.statsSince;
     if (d.settings) { S.settings = d.settings; view.center = true; }
   }
 
@@ -118,13 +127,17 @@
     const before = snapshot(withSettings);
     const result = change();
     if (snapshot(withSettings) === before) return result;
+    recordChange(before, label);
+    return result;
+  }
+
+  function recordChange(before, label, save = true) {
     undoStack.push({ label, data: before });
     if (undoStack.length > 200) undoStack.shift();
     redoStack.length = 0;
     hideToast();
-    persist();
+    if (save) persist();
     render();
-    return result;
   }
 
   function step(from, to) {
@@ -132,25 +145,33 @@
     if (!entry) return false;
     const data = JSON.parse(entry.data);
     to.push({ label: entry.label, data: snapshot(!!data.settings) });
+    const statsSince = S.statsSince;
     restore(data);
+    if (statsSince && entry.label !== 'Reset Grod' && entry.label !== 'Import') S.statsSince = statsSince;
+    window.CalendarUIHooks?.invalidate();
     view.renaming = null;
     hideToast();
-    persist();
+    persist(entry.label !== 'Reset Grod' || from === undoStack);
     render();
     return true;
   }
   const undo = () => step(undoStack, redoStack);
   const redo = () => step(redoStack, undoStack);
 
-  let savingBlocked = false, saveFailureShown = false;
-  function persist() {
+  let savingBlocked = false, saveFailureShown = false, lastSave = null;
+  const pendingSaves = new Set();
+  const saveJSON = state => JSON.stringify(C.serialize(state), null, 2);
+  function persist(startStats = true) {
     if (!ready || savingBlocked) return;
-    call('save', { json: JSON.stringify(C.serialize(S), null, 2) }).then(() => { saveFailureShown = false; }).catch(error => {
+    if (startStats && !S.statsSince) S.statsSince = C.todayISO();
+    const save = lastSave = call('save', { json: saveJSON(S) });
+    pendingSaves.add(save);
+    save.then(() => { saveFailureShown = false; }).catch(error => {
       if (!native && !saveFailureShown) {
         saveFailureShown = true;
         call('alert', { title: 'Your changes couldn’t be saved.', message: error.message });
       }
-    });
+    }).finally(() => pendingSaves.delete(save));
   }
 
   // ---------------------------------------------------------------- chips
@@ -238,7 +259,7 @@
   }
 
   function newClassSideHTML() {
-    const open = view.addingClass || !S.classes.length;
+    const open = view.addingClass || !C.activeClasses(S).length;
     return '<div class="side">' + (open
       ? '<input class="inline" id="new-class-input" placeholder="Class name" maxlength="80" spellcheck="false">'
       : '<button type="button" class="new-class" data-act="new-class">' + ICON.plus + '<span>New class</span></button>') + '</div>';
@@ -247,7 +268,7 @@
   // ---------------------------------------------------------------- timeline
   function itemsByClass() {
     const map = new Map();
-    for (const it of C.sorted(S.items)) {
+    for (const it of C.sorted(C.activeItems(S))) {
       if (!map.has(it.classId)) map.set(it.classId, []);
       map.get(it.classId).push(it);
     }
@@ -288,7 +309,7 @@
       '<div class="head">' + cornerHTML() + '<div class="ruler" style="width:' + totalW + 'px">' + ruler + '</div></div>';
 
     let hinted = false;
-    for (const c of S.classes) {
+    for (const c of C.activeClasses(S)) {
       const items = groups.get(c.id) || [];
       const L = C.layoutWeeks(items, R);
       const height = Math.max(70, PAD_Y * 2 + L.lanes * LANE_H - (LANE_H - CHIP_H) + 24);
@@ -324,7 +345,7 @@
       (any ? '<div class="now-line" style="left:' + (SIDE_W + nowX) + 'px"></div>' : '') +
       '<div class="head">' + cornerHTML() + '<div class="cp-track" style="width:' + trackW + 'px">' +
       (any ? '<span class="now-label" style="left:' + nowX + 'px">Today</span>' : '') + '</div></div>';
-    for (const c of S.classes) {
+    for (const c of C.activeClasses(S)) {
       const r = K.rows.get(c.id);
       let chips = '';
       r.past.forEach((it, j) => {
@@ -358,7 +379,7 @@
   }
 
   function renderOutsideTimeline() {
-    const items = layout.R ? C.sorted(C.outsideRange(S.items, layout.R)) : [];
+    const items = layout.R ? C.sorted(C.outsideRange(C.activeItems(S), layout.R)) : [];
     outsideTimeline.hidden = !items.length;
     if (!items.length) outsideTimeline.open = false;
     $('summary', outsideTimeline).textContent = plural(items.length, 'item') + ' outside the timeline';
@@ -407,7 +428,7 @@
       const weeks = C.diffDays(previous.R.start, layout.R.start) / 7;
       moveHorizontally((Math.round(x / previous.weekWidth) + weeks) * WEEK_W, false);
     }
-    if (!dlg.open && !calendarsDlg.open) {
+    if (!modalOpen()) {
       const input = view.renaming ? $('#rename-input') : $('#new-class-input');
       if (input) {
         if (draft && draft.id === input.id && draft.classId === input.closest('.row')?.dataset.class) {
@@ -423,6 +444,8 @@
       }
     }
     rendering = false;
+    if (statsDlg.open) refreshStats();
+    if (resetDlg.open && !resetBusy) refreshResetDescription();
     syncNative();
   }
 
@@ -495,7 +518,7 @@
 
   function toggle(id) {
     const it = find(id);
-    if (it) commit(it.done ? 'Mark as Not Done' : 'Mark as Done', () => { it.done = !it.done; });
+    if (it) commit(it.done ? 'Mark as Not Done' : 'Mark as Done', () => C.setDone(it, !it.done));
   }
 
   async function openURL(url) {
@@ -577,7 +600,7 @@
       case 'up': commit('Move Class', () => C.moveClass(S, classId, -1)); break;
       case 'down': commit('Move Class', () => C.moveClass(S, classId, 1)); break;
       case 'catch-up': {
-        const n = commit('Mark Done', () => C.markPastDone(S, classId, today));
+        const n = commit('Mark Done', () => C.markPastDone(S, classId, C.todayISO()));
         if (n) toast(plural(n, 'lecture') + ' marked done');
         break;
       }
@@ -586,6 +609,7 @@
         if (first) reveal(first.id, true);
         break;
       }
+      case 'archive': archive([c]); break;
       case 'delete': {
         let approved;
         do {
@@ -607,7 +631,8 @@
 
   async function classMenu(classId) {
     const s = stat.get(classId);
-    const i = S.classes.findIndex(c => c.id === classId);
+    const classes = C.activeClasses(S);
+    const i = classes.findIndex(c => c.id === classId);
     if (i < 0) return;
     const pick = await call('menu', {
       items: [
@@ -616,8 +641,9 @@
         { separator: true },
         { id: 'rename', title: 'Rename' },
         { id: 'up', title: 'Move Up', disabled: i === 0 },
-        { id: 'down', title: 'Move Down', disabled: i === S.classes.length - 1 },
+        { id: 'down', title: 'Move Down', disabled: i === classes.length - 1 },
         { separator: true },
+        { id: 'archive', title: 'Archive Class' },
         { id: 'delete', title: 'Delete Class…' },
       ].filter(Boolean),
     });
@@ -690,7 +716,7 @@
     current.held = true;
     current.previousSelection = selectedId;
     lastToggle = null;
-    if (!current.chip.isConnected || dlg.open || calendarsDlg.open) return;
+    if (!current.chip.isConnected || modalOpen()) return;
     selectChip(current.id);
     hideCard();
     quietChip = current.id;
@@ -784,7 +810,7 @@
   document.addEventListener('keydown', e => {
     const escape = e.key === 'Escape';
     if (!escape && e.key !== 'Delete' && e.key !== 'Backspace') return;
-    if (e.defaultPrevented || e.isComposing || dlg.open || calendarsDlg.open) return;
+    if (e.defaultPrevented || e.isComposing || modalOpen()) return;
     const active = activeControl();
     if (active && (active.matches('input, textarea, select') || active.isContentEditable)) return;
     const focused = active?.matches('#grid .chip') ? active : null;
@@ -840,7 +866,9 @@
       if (e.detail > 1 && lastToggle?.id === id && lastToggle.detail === e.detail - 1) {
         // The first click of a double-click already toggled the item; take that back and edit.
         if (undoStack[undoStack.length - 1] === lastToggle.entry) {
+          const statsSince = S.statsSince;
           restore(JSON.parse(undoStack.pop().data));
+          if (statsSince) S.statsSince = statsSince;
           if (lastToggle.evicted) undoStack.unshift(lastToggle.evicted);
           redoStack.push(...lastToggle.redo);
           persist();
@@ -937,7 +965,7 @@
       const wasOpen = view.addingClass;
       view.addingClass = false;
       if (name) commit('Add Class', () => C.addClass(S, name));
-      else if (wasOpen && S.classes.length) render();
+      else if (wasOpen && C.activeClasses(S).length) render();
     } else if (t.id === 'rename-input') {
       finishRename(true);
     }
@@ -990,7 +1018,7 @@
   function showCard(id) {
     const it = find(id);
     const el = chipEl(id);
-    if (!it || !el || dlg.open) return;
+    if (!it || !el || modalOpen()) return;
     const n = C.diffDays(it.date, today);
     const st = C.status(it, today);
     let when = C.fmtMedium(it.date) + ' · ';
@@ -1092,8 +1120,9 @@
 
   // ---------------------------------------------------------------- toast
   let toastTimer = 0;
-  function toast(text) {
+  function toast(text, canUndo = true) {
     $('#toast-text').textContent = text;
+    $('#toast-undo').hidden = !canUndo;
     toastEl.hidden = false;
     clearTimeout(toastTimer);
     toastTimer = setTimeout(hideToast, 6000);
@@ -1149,17 +1178,18 @@
   weekdaysEl.innerHTML = C.WEEKDAYS.map((name, i) => '<button type="button" data-wd="' + i + '" aria-pressed="false" aria-label="' + name + '">' + name[0] + '</button>').join('');
 
   function defaultClassId() {
-    return classOf(view.lastClassId) ? view.lastClassId : S.classes[0].id;
+    return classOf(view.lastClassId) ? view.lastClassId : C.activeClasses(S)[0].id;
   }
 
   function openItem(id, preset) {
-    if (dlg.open) return;
-    if (!S.classes.length) { startNewClass(); return; }
+    if (modalOpen()) return;
+    const classes = C.activeClasses(S);
+    if (!classes.length) { if (!id) startNewClass(); return; }
     const it = id ? find(id) : null;
     if (id && !it) return;
     editingId = it ? it.id : null;
     const v = it || Object.assign({ type: 'lecture', classId: defaultClassId(), date: today, title: '', link: '', done: false }, preset);
-    f.classId.innerHTML = S.classes.map(c => '<option value="' + esc(c.id) + '">' + esc(c.name) + '</option>').join('');
+    f.classId.innerHTML = classes.map(c => '<option value="' + esc(c.id) + '">' + esc(c.name) + '</option>').join('');
     f.classId.value = v.classId;
     f.type.value = v.type;
     // Imported items may be outside the normal add range; retain their week when editing.
@@ -1249,12 +1279,11 @@
     } else if (isSeries()) {
       const dates = seriesDates();
       if (!dates.length) return;
-      const added = commit('Add', () => C.addSeries(S, base, dates, { today }));
+      const added = commit('Add', () => C.addSeries(S, base, dates, { today: C.todayISO() }));
       show = added[0].id;
       message = 'Added ' + plural(added.length, base.type);
     } else {
-      const it = Object.assign({ id: C.uid() }, base);
-      commit('Add', () => { S.items.push(it); });
+      const it = commit('Add', () => C.addItem(S, base));
       show = it.id;
     }
     const added = !editingId;
@@ -1289,7 +1318,7 @@
   let calendarClassOptions = '';
 
   function calendarOptions(auto) {
-    return (auto ? '<option value="">Auto</option>' : '') + S.classes.map(c =>
+    return (auto ? '<option value="">Auto</option>' : '') + C.activeClasses(S).map(c =>
       '<option value="' + esc(c.id) + '">' + esc(c.name) + '</option>').join('');
   }
 
@@ -1305,17 +1334,17 @@
       picker.value = classOf(selected) ? selected : '';
     }
     calendarList.innerHTML = data.feeds.map(feed => {
-      const cls = classOf(feed.classId);
-      const when = feed.syncing ? 'Syncing…' : feed.lastSynced && !isNaN(Date.parse(feed.lastSynced))
+      const cls = S.classes.find(c => c.id === feed.classId);
+      const when = feed.paused ? 'Paused for archived classes' : feed.syncing ? 'Syncing…' : feed.lastSynced && !isNaN(Date.parse(feed.lastSynced))
         ? new Date(feed.lastSynced).toLocaleString() : 'Never synced';
       return '<div class="calendar-row"><div class="calendar-info"><div class="calendar-url" title="' + esc(feed.url) + '">' + esc(feed.url) + '</div><div class="calendar-meta">' + esc(cls ? cls.name : 'Auto') + ' · ' + esc(when) + (feed.error ? ' · ' + esc(feed.error) : '') + '</div></div>' +
-        '<button type="button" data-calendar-action="sync" data-id="' + esc(feed.id) + '"' + (feed.syncing ? ' disabled' : '') + '>Sync</button><button type="button" data-calendar-action="remove" data-id="' + esc(feed.id) + '">Remove</button></div>';
+        '<button type="button" data-calendar-action="sync" data-id="' + esc(feed.id) + '"' + (feed.syncing || feed.paused ? ' disabled' : '') + '>Sync</button><button type="button" data-calendar-action="remove" data-id="' + esc(feed.id) + '">Remove</button></div>';
     }).join('');
     const previousAssignment = $('#calendar-assign-class')?.value;
     const count = data.unmatched;
     calendarUnmatched.hidden = !count;
     calendarUnmatched.innerHTML = count ? '<div>' + plural(count, 'unmatched event') + '</div>' +
-      '<label class="field"><span>Assign to</span><span class="with-btn"><select id="calendar-assign-class">' + calendarOptions(false) + '</select><button type="button" data-calendar-action="assign"' + (S.classes.length ? '' : ' disabled') + '>Assign</button></span></label>' : '';
+      '<label class="field"><span>Assign to</span><span class="with-btn"><select id="calendar-assign-class">' + calendarOptions(false) + '</select><button type="button" data-calendar-action="assign"' + (C.activeClasses(S).length ? '' : ' disabled') + '>Assign</button></span></label>' : '';
     if (count && classOf(previousAssignment)) $('#calendar-assign-class').value = previousAssignment;
     calendarSkipped.hidden = !data.skipped.length;
     calendarSkipped.querySelector('summary').textContent = data.skipped.length + ' skipped';
@@ -1358,7 +1387,7 @@
   }
 
   function openCalendars() {
-    if (!window.CalendarUIHooks || calendarsDlg.open) return;
+    if (!window.CalendarUIHooks || modalOpen()) return;
     clearCalendarFeedback();
     calendarSkipped.open = false;
     calendarsDlg.showModal();
@@ -1400,7 +1429,7 @@
   calendarNotices.addEventListener('click', e => {
     const button = e.target.closest('[data-notice-index]');
     if (button) {
-      const note = S.calendarSkipped[+button.dataset.noticeIndex];
+      const note = window.CalendarUIHooks.list().skipped[+button.dataset.noticeIndex];
       if (note) window.CalendarUIHooks.importNotice(note);
     }
   });
@@ -1411,11 +1440,195 @@
   $('#calendar-close').addEventListener('click', () => calendarsDlg.close());
   calendarsDlg.addEventListener('close', syncNative);
 
+  // ---------------------------------------------------------------- archive and reset
+  const archivedDlg = $('#archived-dlg'), archiveList = $('#archived-list');
+  const resetDlg = $('#reset-dlg'), resetForm = $('#reset-form'), resetWord = $('#reset-word');
+  const resetSubmit = $('#reset-submit'), resetCancel = $('#reset-cancel'), resetArchive = $('#reset-archive');
+  let resetBusy = false;
+  const classCount = n => n === 1 ? '1 class' : n + ' classes';
+
+  function showDialog(dialog) {
+    hideCard();
+    hideGhost();
+    dialog.showModal();
+    syncNative();
+  }
+
+  function archive(classes, all = false) {
+    if (!classes.length) return;
+    window.CalendarUIHooks.invalidate();
+    view.renaming = null;
+    if (classes.length === C.activeClasses(S).length) view.center = true;
+    commit(all ? 'Archive All Classes' : 'Archive Class', () => C.archiveClasses(S, all ? null : classes[0].id));
+    toast(all ? 'Archived ' + classCount(classes.length) : 'Archived ' + classes[0].name);
+  }
+
+  async function archiveAll() {
+    let counts;
+    do {
+      counts = [C.activeClasses(S).length, C.activeItems(S).length];
+      if (!counts[0]) return;
+      const confirmed = await call('confirm', {
+        title: 'Archive all classes?',
+        message: classCount(counts[0]) + ' and ' + plural(counts[1], 'item') + ' will be archived.',
+        confirm: 'Archive All',
+      });
+      if (!confirmed) return;
+    } while (counts[0] !== C.activeClasses(S).length || counts[1] !== C.activeItems(S).length);
+    archive(C.activeClasses(S), true);
+  }
+
+  function refreshArchive() {
+    const classes = S.classes.filter(c => c.archivedAt);
+    archiveList.innerHTML = classes.map(c => {
+      const items = C.sorted(S.items.filter(it => it.classId === c.id));
+      const span = items.length ? [items[0].date, items[items.length - 1].date].filter((date, i, dates) => i === 0 || date !== dates[0]).join(' – ') : '';
+      const counts = C.TYPES.map(type => [type, items.filter(it => it.type === type).length])
+        .filter(([, count]) => count).map(([type, count]) => plural(count, type));
+      return '<div class="calendar-row"><div class="calendar-info"><strong>' + esc(c.name) + '</strong>' +
+        '<div class="calendar-meta">' + (counts.join(' · ') || 'No items') + (span ? ' · ' + span : '') +
+        '</div><div class="calendar-meta">Archived ' + c.archivedAt + '</div></div>' +
+        '<button type="button" data-restore="' + esc(c.id) + '" aria-label="Restore ' + esc(c.name) + '">Restore</button>' +
+        '<button type="button" class="danger" data-delete="' + esc(c.id) + '" aria-label="Delete ' + esc(c.name) + '">Delete</button></div>';
+    }).join('') || '<p>No archived classes.</p>';
+  }
+
+  archiveList.addEventListener('click', async e => {
+    const button = e.target.closest('button');
+    if (!button) return;
+    const id = button.dataset.restore ?? button.dataset.delete;
+    const cls = S.classes.find(c => c.id === id && c.archivedAt);
+    if (!cls) return;
+    if (button.dataset.restore !== undefined) {
+      window.CalendarUIHooks.invalidate();
+      commit('Restore Class', () => C.restoreClass(S, id));
+      toast('Restored ' + cls.name);
+    } else {
+      const confirmed = await call('confirm', {
+        title: 'Delete ' + cls.name + '?',
+        message: 'Its ' + plural(S.items.filter(it => it.classId === id).length, 'item') + ' will be deleted too.',
+        confirm: 'Delete', destructive: true,
+      });
+      if (!confirmed || !archivedDlg.open || !S.classes.includes(cls) || !cls.archivedAt) return;
+      window.CalendarUIHooks.invalidate();
+      commit('Delete Class', () => C.removeClass(S, id));
+      toast('Deleted ' + cls.name);
+    }
+    refreshArchive();
+    ($('button', archiveList) || $('#archived-close')).focus();
+  });
+  $('#archived-close').addEventListener('click', () => archivedDlg.close());
+  archivedDlg.addEventListener('close', () => { render(); });
+
+  function refreshResetDescription() {
+    $('#reset-description').textContent = 'Erase ' + classCount(S.classes.length) +
+      ' (including archived), ' + plural(S.items.length, 'item') + ' and ' + plural(S.calendars.length, 'calendar') +
+      ', including unmatched and skipped events. View and appearance are kept.';
+    resetArchive.hidden = !C.activeClasses(S).length;
+  }
+
+  function openReset() {
+    refreshResetDescription();
+    resetWord.value = '';
+    resetSubmit.disabled = true;
+    $('#reset-error').hidden = true;
+    showDialog(resetDlg);
+    resetCancel.focus();
+  }
+
+  const resetConfirmed = () => resetWord.value.trim().toLowerCase() === 'reset';
+  resetWord.addEventListener('input', () => { resetSubmit.disabled = resetBusy || !resetConfirmed(); });
+  resetWord.addEventListener('keydown', e => { if (e.key === 'Enter' && !resetConfirmed()) e.preventDefault(); });
+  resetCancel.addEventListener('click', () => resetDlg.close());
+  resetArchive.addEventListener('click', () => { resetDlg.close(); commandAction(archiveAll, 'Archive failed.'); });
+  resetDlg.addEventListener('cancel', e => { if (resetBusy) e.preventDefault(); });
+  resetDlg.addEventListener('close', syncNative);
+  resetForm.addEventListener('submit', async e => {
+    e.preventDefault();
+    if (!resetDlg.open || resetBusy || !resetConfirmed()) return;
+    const errorText = $('#reset-error');
+    resetBusy = true;
+    window.CalendarUIHooks.invalidate();
+    for (const control of resetForm.elements) control.disabled = true;
+    errorText.hidden = true;
+    try {
+      if (savingBlocked) throw new Error('Saving is disabled for this session.');
+      await Promise.all([...pendingSaves, lastSave]);
+      const empty = C.normalize({ classes: [], items: [], settings: S.settings });
+      const saved = await call('reset', { json: saveJSON(empty), current: saveJSON(S) });
+      if (!saved) throw new Error('The backup or data file could not be saved.');
+      const before = snapshot();
+      restore(empty);
+      view.center = true;
+      view.renaming = view.lastClassId = null;
+      view.addingClass = false;
+      resetDlg.close();
+      const changed = snapshot() !== before;
+      if (changed) recordChange(before, 'Reset Grod', false);
+      else render();
+      toast('Backup kept. Use Import to bring it back.', changed);
+    } catch (error) {
+      errorText.textContent = 'Grod couldn’t be reset. ' + error.message;
+      errorText.hidden = false;
+    } finally {
+      resetBusy = false;
+      for (const control of resetForm.elements) control.disabled = false;
+      resetSubmit.disabled = !resetConfirmed();
+      if (resetDlg.open) resetWord.focus();
+    }
+  });
+
+  // ---------------------------------------------------------------- stats
+  const statsDlg = $('#stats-dlg'), statsScope = $('#stats-scope');
+  const dash = '–';
+  const of = count => count.done + ' of ' + count.total;
+  const rate = count => count.total ? of(count) + ' (' + Math.round(100 * count.done / count.total) + '%)' : dash;
+  const fact = (label, value) => '<dt>' + label + '</dt><dd>' + value + '</dd>';
+
+  function refreshStats() {
+    const scope = statsScope.value;
+    const classes = S.classes.filter(c => scope === 'all' || (scope === 'active' && !c.archivedAt) ||
+      (scope === 'archived' && c.archivedAt) || scope === 'class:' + c.id);
+    const report = C.completionStats(S, C.todayISO(), classes);
+    const highest = Math.max(1, ...report.ticks.map(week => week.count));
+    const bars = report.ticks.map(({ start, count }) => '<li title="' + start + ' · ' + plural(count, 'lecture') + '">' +
+      '<span class="visually-hidden">Week of ' + start + ', ' + plural(count, 'lecture') + ' ticked</span>' +
+      '<span class="tick-bar" aria-hidden="true" style="--bar-height:' + (100 * count / highest) + '%"></span>' +
+      '<span aria-hidden="true">' + C.fmtShort(start) + '</span></li>').join('');
+    $('#stats-body').innerHTML = '<dl>' +
+      fact('Lectures done', of(report.totals.lecture)) + fact('Assignments done', of(report.totals.assignment)) +
+      fact('Exams done', of(report.totals.exam)) + fact('Lectures on time', rate(report.onTime.lecture)) +
+      fact('Assignments on time', rate(report.onTime.assignment)) +
+      fact('Average days to tick a lecture', report.averageDays === null ? dash : report.averageDays.toFixed(1)) +
+      fact('Current streak', report.streak ? plural(report.streak.current, 'week') : dash) +
+      fact('Longest streak', report.streak ? plural(report.streak.longest, 'week') : dash) +
+      '</dl><h3>Lectures ticked · Last 12 weeks</h3>' +
+      (report.tickCount ? '<ul class="tick-chart" role="list">' + bars + '</ul>' : '<div>' + dash + '</div>') +
+      (classes.length ? '<table aria-label="Stats by class"><thead><tr><th scope="col">Class</th><th scope="col">Lectures done</th>' +
+       '<th scope="col">On time</th></tr></thead><tbody>' + classes.map(c => {
+        const row = report.byClass.get(c.id);
+        return '<tr><th scope="row">' + esc(c.name) + '</th><td>' + of(row.lectures) + '</td><td>' + rate(row.onTime) + '</td></tr>';
+      }).join('') + '</tbody></table>' : '') +
+      '<p class="timing-note">Timing is recorded from ' + (S.statsSince || C.todayISO()) + ' on.</p>';
+  }
+
+  function openStats() {
+    statsScope.innerHTML = '<option value="all">All classes</option><option value="active">Active</option>' +
+      '<option value="archived">Archived</option>' + S.classes.map(c =>
+        '<option value="class:' + esc(c.id) + '">' + esc(c.name) + (c.archivedAt ? ' (archived)' : '') + '</option>').join('');
+    refreshStats();
+    showDialog(statsDlg);
+    statsScope.focus();
+  }
+  statsScope.addEventListener('change', refreshStats);
+  $('#stats-close').addEventListener('click', () => statsDlg.close());
+  statsDlg.addEventListener('close', syncNative);
+
   // ---------------------------------------------------------------- import / export
-  const summary = d => (d.classes.length === 1 ? '1 class' : d.classes.length + ' classes') + ', ' + plural(d.items.length, 'item');
+  const summary = d => classCount(d.classes.length) + ', ' + plural(d.items.length, 'item');
 
   async function exportData() {
-    await call('export', { json: JSON.stringify(C.serialize(S), null, 2), filename: 'Grod ' + today + '.json' });
+    await call('export', { json: saveJSON(S), filename: 'Grod ' + today + '.json' });
   }
 
   async function importData() {
@@ -1430,6 +1643,7 @@
     let before;
     do {
       before = snapshot(true);
+      if (!data.statsSince && S.statsSince) data.statsSince = S.statsSince;
       if (snapshot(true, data) === before) return;
       if (S.classes.length || S.items.length || S.calendars.length || S.calendarUnmatched.length || S.calendarSkipped.length || data.dropped) {
         const ok = await call('confirm', {
@@ -1441,15 +1655,20 @@
         });
         if (!ok) return;
       }
-      if (snapshot(true) === before) await call('backUpBeforeImport');
+      if (snapshot(true) === before) {
+        await lastSave;
+        await call('backUpBeforeImport');
+      }
     } while (snapshot(true) !== before);
     view.center = true;
     view.renaming = null;
+    window.CalendarUIHooks.invalidate();
     commit('Import', () => restore(data), true);
     toast('Imported ' + summary(data));
   }
 
   // ---------------------------------------------------------------- commands from the menu bar and toolbar
+  const commandAction = (action, title) => action().catch(error => call('alert', { title, message: error.message }));
   const textFocused = () => {
     const a = activeControl();
     // The untouched new-class field receives automatic focus after deleting the last class.
@@ -1468,7 +1687,8 @@
       undoLabel: top(undoStack),
       redoLabel: top(redoStack),
       text: textFocused(),
-      modal: dlg.open || calendarsDlg.open,
+      modal: modalOpen(),
+      hasActiveClasses: !!C.activeClasses(S).length,
     };
     const key = JSON.stringify(msg);
     if (key === lastSync) return;
@@ -1482,21 +1702,29 @@
     command(name, arg) {
       if (!ready) return false;
       switch (name) {
-        case 'undo': return textFocused() ? document.execCommand('undo') : !dlg.open && !calendarsDlg.open && undo();
-        case 'redo': return textFocused() ? document.execCommand('redo') : !dlg.open && !calendarsDlg.open && redo();
+        case 'undo': return !resetBusy && (textFocused() ? document.execCommand('undo') : !modalOpen() && undo());
+        case 'redo': return !resetBusy && (textFocused() ? document.execCommand('redo') : !modalOpen() && redo());
         case 'theme':
+          if (resetBusy) return false;
           if (C.THEMES.includes(arg)) { S.settings.theme = arg; persist(); syncNative(); }
           return true;
       }
-      if (dlg.open || calendarsDlg.open) return false;
+      if (modalOpen()) return false;
       switch (name) {
         case 'new-item': openItem(null); break;
         case 'new-class': startNewClass(); break;
         case 'view': setView(arg); break;
         case 'today': scrollToNow(true); break;
-        case 'import': importData().catch(error => call('alert', { title: 'Import failed.', message: error.message })); break;
-        case 'export': exportData().catch(error => call('alert', { title: 'Export failed.', message: error.message })); break;
+        case 'import': commandAction(importData, 'Import failed.'); break;
+        case 'export': commandAction(exportData, 'Export failed.'); break;
         case 'calendars': openCalendars(); break;
+        case 'archived-classes': refreshArchive(); showDialog(archivedDlg); break;
+        case 'archive-all':
+          if (!C.activeClasses(S).length) return false;
+          commandAction(archiveAll, 'Archive failed.');
+          break;
+        case 'reset': openReset(); break;
+        case 'stats': openStats(); break;
         default: return false;
       }
       return true;
@@ -1551,16 +1779,10 @@
     }
     ready = true;
     render();
-    window.Calendar.start({ state: () => S, call, snapshot, persist, async finishEditing() {
+    window.Calendar.start({ state: () => S, call, snapshot, persist, isPaused: () => resetBusy, async finishEditing() {
       while (dlg.open) await new Promise(resolve => dlg.addEventListener('close', resolve, { once: true }));
     }, changed(before, label) {
-      if (snapshot() === before) return;
-      undoStack.push({ label, data: before });
-      if (undoStack.length > 200) undoStack.shift();
-      redoStack.length = 0;
-      hideToast();
-      persist();
-      render();
+      if (snapshot() !== before) recordChange(before, label);
     } });
     call('ready').catch(() => {});
     if (notice) call('alert', { title: 'Grod data file', message: notice });

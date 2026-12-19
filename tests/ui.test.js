@@ -9,6 +9,14 @@
   const $ = (s, el) => (el || document).querySelector(s);
   const $$ = (s, el) => Array.from((el || document).querySelectorAll(s));
   const sleep = ms => new Promise(r => setTimeout(r, ms));
+  async function waitFor(name, condition) {
+    const deadline = performance.now() + 5000;
+    do {
+      if (await condition()) return;
+      await sleep(30);
+    } while (performance.now() < deadline);
+    if (!await condition()) throw new Error('Timed out waiting for ' + name);
+  }
   const state = () => window.App.inspect().state;
   const today = C.todayISO();
   const failures = [];
@@ -24,13 +32,32 @@
   const type = (input, value) => { input.value = value; input.dispatchEvent(new Event('input', { bubbles: true })); };
   const key = (el, k, extra) => el.dispatchEvent(new KeyboardEvent('keydown', Object.assign({ key: k, bubbles: true, cancelable: true }, extra)));
   const chip = id => $('.chip[data-id="' + id + '"]');
+  const mouse = (el, event, relatedTarget = null) => el.dispatchEvent(new MouseEvent(event, { bubbles: true, relatedTarget }));
+  async function hoverChip(id) {
+    const pill = chip(id);
+    const track = pill.parentElement;
+    mouse(pill, 'mouseout', track);
+    mouse(pill, 'mouseover', track);
+    try { await waitFor('hover card', () => !$('#card').hidden); }
+    catch (_) { return false; }
+    return true;
+  }
   const row = classId => $('.row[data-class="' + classId + '"]');
   const snap = name => bridge({ op: 'test.snapshot', name });
+  async function snapThemes(name) {
+    for (const theme of ['light', 'dark']) {
+      window.App.command('theme', theme);
+      await waitFor(theme + ' appearance', () => matchMedia('(prefers-color-scheme: ' + theme + ')').matches);
+      check('captures ' + name + ' in ' + theme, await snap(name + '-' + theme));
+    }
+  }
   const menu = (path, perform) => bridge({ op: 'test.menu', path, perform: perform !== false });
   const saved = async () => JSON.parse(await bridge({ op: 'test.file' }));
   const f = $('#item-form').elements;
   const dlg = $('#item-dlg');
   const inside = (inner, outer) => inner.left >= outer.left - 0.5 && inner.right <= outer.right + 0.5 && inner.top >= outer.top - 0.5 && inner.bottom <= outer.bottom + 0.5;
+  const dialogFits = dialog => dialog.open &&
+    inside(dialog.getBoundingClientRect(), { left: 0, top: 0, right: innerWidth, bottom: innerHeight });
   function selectDate(date) {
     let weeks = C.diffDays(C.mondayOf(date), C.mondayOf(f.date.value)) / 7;
     while (weeks !== 0) {
@@ -242,17 +269,18 @@
     const lectures = () => C.classLectures(state(), bio);
     const first = lectures()[0].id;
     click(chip(first));
-    eq('one click marks a lecture done', [find(first).done, chip(first).classList.contains('s-done')], [true, true]);
+    eq('one click marks a lecture done today', [find(first).done, find(first).doneAt, chip(first).classList.contains('s-done')], [true, today, true]);
     check('done pill exposes its check and pressed state', chip(first).getAttribute('aria-pressed') === 'true' && !!$('svg', chip(first)));
     eq('behind count drops', $('.behind-badge', row(bio)).textContent, (past - 1) + ' behind');
     eq('done state is saved', (await saved()).items.find(i => i.id === first).done, true);
     click(chip(first));
-    eq('clicking again clears it', find(first).done, false);
+    eq('clicking again clears the tick and its date', [find(first).done, find(first).doneAt], [false, undefined]);
 
     // Mark Done Through Here (context menu action)
     const tenth = lectures()[9].id;
     await window.App.itemAction(tenth, 'through');
     eq('mark done through here', lectures().filter(i => i.done).length, 10);
+    check('mark through dates every new tick today', lectures().filter(i => i.done).every(i => i.doneAt === today));
     eq('behind count after catching up', $('.behind-badge', row(bio)).textContent, (past - 10) + ' behind');
     eq('corner shows the total', $('.head .total').textContent, (past - 10) + ' behind');
 
@@ -270,23 +298,25 @@
     check('no repeat options when editing', $('#repeat').hidden && !$('#item-delete').hidden);
     eq('editing preselects its weekday', $('#date-days input:checked').value, find(target).date);
     type(f.title, 'Membranes');
-    type(f.link, 'canvas.ubc.ca/courses/1/l11');
+    type(f.link, 'course.example.test/lectures/11');
     await snap('03-edit-form');
     $('#item-form').requestSubmit();
     await sleep(30);
-    eq('edit is applied', [find(target).title, find(target).link], ['Membranes', 'https://canvas.ubc.ca/courses/1/l11']);
+    eq('edit is applied', [find(target).title, find(target).link], ['Membranes', 'https://course.example.test/lectures/11']);
     eq('timeline pill shows the lecture title', $('.n', chip(target)).textContent, 'Membranes');
     check('linked lectures are underlined', chip(target).classList.contains('has-link'));
 
     // ------------------------------------------------------------ hover card and opening the link
-    chip(target).dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
-    await sleep(450);
-    check('hover card appears without a native pill tooltip', !$('#card').hidden && !chip(target).hasAttribute('title') && !!chip(target).getAttribute('aria-label'));
-    eq('card names the lecture', $('#card .c1').textContent, 'Membranes');
-    eq('card offers the link', $('#card .open span').textContent, 'canvas.ubc.ca');
-    await snap('04-hover-card');
-    click($('#card .open'));
-    check('card closes after opening', $('#card').hidden);
+    const hovered = await hoverChip(target);
+    check('hover card appears without a native pill tooltip', hovered && !chip(target).hasAttribute('title') && !!chip(target).getAttribute('aria-label'));
+    eq('card names the lecture', $('#card .c1')?.textContent, 'Membranes');
+    eq('card offers the link', $('#card .open span')?.textContent, 'course.example.test');
+    if (hovered) {
+      await snap('04-hover-card');
+      const link = $('#card .open');
+      if (link) click(link);
+      check('card closes after opening', !!link && $('#card').hidden);
+    }
     click(chip(target), 1, { metaKey: true });
     eq('command-click opens without toggling', find(target).done, false);
 
@@ -484,7 +514,7 @@
       const depth = window.App.inspect().undo;
       let p = startPress(dragId);
       pointer(document, 'pointermove', { x: p.x + 3, y: p.y });
-      await sleep(400);
+      await waitFor('held selection in ' + mode, () => selection()[0] === dragId);
       eq(mode + ': holding under the drag threshold selects while pressed', selection(), [dragId]);
       eq(mode + ': the selected pill has an outline', getComputedStyle(chip(dragId)).outlineStyle, 'solid');
       releasePress(dragId, p);
@@ -500,7 +530,7 @@
       await sleep(30);
 
       p = startPress(otherId);
-      await sleep(400);
+      await waitFor('replacement selection in ' + mode, () => selection()[0] === otherId);
       eq(mode + ': selecting another pill replaces the selection', selection(), [otherId]);
       const moved = { x: p.x + 4, y: p.y };
       pointer(document, 'pointermove', moved);
@@ -515,7 +545,7 @@
       eq(mode + ': Delete after clearing selection leaves data unchanged', JSON.stringify(find(dragId)), beforeDrag);
 
       p = startPress(dragId);
-      await sleep(400);
+      await waitFor('selection before deletion in ' + mode, () => selection()[0] === dragId);
       releasePress(dragId, p);
       if (mode === 'timeline') {
         await window.App.classAction(bio, 'rename');
@@ -538,7 +568,7 @@
     }
     window.App.command('view', 'timeline');
     const assignmentPress = startPress(lab);
-    await sleep(400);
+    await waitFor('held assignment selection', () => selection()[0] === lab);
     releasePress(lab, assignmentPress);
     window.App.command('view', 'compact');
     key(document, 'Delete');
@@ -590,9 +620,13 @@
     eq('undo after import restores the old data', JSON.stringify({ classes: state().classes, items: state().items }), mine);
     window.App.command('redo');
     await sleep(100);
+    const outside = $('#outside-timeline');
+    eq('outside list counts imported outliers', [outside.hidden, $('summary', outside).textContent], [false, '2 items outside the timeline']);
+    $('summary', outside).click();
+    await waitFor('expanded outside list', () => outside.open);
     for (const [id, date] of [['before-range', '2019-12-15'], ['after-range', '2036-01-15']]) {
-      window.App.openItem(id);
-      eq('imported date is selected when editing ' + id, [f.date.value, $('#date-days input:checked').value], [date, date]);
+      click($('[data-id="' + id + '"]', outside));
+      eq('opening from the outside list selects the date for ' + id, [dlg.open, f.date.value, $('#date-days input:checked')?.value], [true, date, date]);
       type(f.title, 'Edited imported item');
       $('#item-form').requestSubmit();
       await sleep(30);
@@ -600,6 +634,7 @@
       window.App.command('undo');
       await sleep(30);
     }
+    outside.open = false;
 
     // ------------------------------------------------------------ appearance
     await snap('07-seeded-dark');
@@ -607,9 +642,7 @@
     await sleep(250);
     await snap('08-seeded-compact');
     check('compact pill retains its accessible full title without a native tooltip', !chip('item-0-0').hasAttribute('title') && chip('item-0-0').getAttribute('aria-label').includes('Molecular mechanisms of gene expression'));
-    chip('item-0-0').dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
-    await sleep(450);
-    check('compact hover card shows the full title', !$('#card').hidden && $('#card .c1').textContent.includes('Molecular mechanisms of gene expression'));
+    check('compact hover card shows the full title', await hoverChip('item-0-0') && $('#card .c1')?.textContent.includes('Molecular mechanisms of gene expression'));
     chip('item-0-0').dispatchEvent(new MouseEvent('mouseout', { bubbles: true }));
     check('compact long title is shown and ellipsized', $('.n', chip('item-0-0')).textContent.startsWith('Molecular mechanisms') && $('.n', chip('item-0-0')).scrollWidth > $('.n', chip('item-0-0')).clientWidth && getComputedStyle($('.n', chip('item-0-0'))).textOverflow === 'ellipsis');
     check('compact check and weekday fit the pill', $$('.cp .chip').every(p => [...p.children].every(el => inside(el.getBoundingClientRect(), p.getBoundingClientRect()))));
@@ -701,13 +734,6 @@
     const url = calendarForm.elements.url, picker = calendarForm.elements.classId;
     const calendarError = $('#calendar-error');
     const syncButton = id => $('[data-calendar-action="sync"][data-id="' + id + '"]');
-    const waitFor = async (name, condition) => {
-      for (let attempt = 0; attempt < 100; attempt++) {
-        if (condition()) return;
-        await sleep(20);
-      }
-      throw new Error('Timed out waiting for ' + name);
-    };
     window.App.command('calendars');
     check('Calendars opens with the URL ready for paste', calendarDlg.open && document.activeElement === url);
     eq('class picker defaults to Auto', picker.value, '');
@@ -812,6 +838,139 @@
     eq('file import keeps skipped notices available', state().calendarSkipped.filter(note => note.feedId === '').length, 2);
     eq('the saved fixture feed is the only subscription', (await saved()).calendars.map(feed => feed.id), [specific.id]);
     click($('#calendar-close'));
+
+    const local = state().items.find(i => i.calendarImport && i.classId === 'class3' && i.type === 'assignment');
+    window.App.openItem(local.id);
+    type(f.title, 'My imported notes');
+    type(f.link, 'https://course.example.test/notes');
+    f.done.checked = true;
+    $('#item-form').requestSubmit();
+    const beforeReimport = JSON.stringify(state().items);
+    window.App.command('calendars');
+    picker.value = 'class3';
+    click($('#calendar-import'));
+    await waitFor('same ICS re-imported', () => !url.disabled && !$('#calendar-summary').hidden);
+    eq('repeat file import keeps all IDs, edits and ticks', JSON.stringify(state().items), beforeReimport);
+    eq('file re-import reports existing events', $('#calendar-summary').textContent, '0 events imported · 7 already present');
+    eq('the edited calendar item has a dated tick', find(local.id).doneAt, today);
+    click($('#calendar-close'));
+
+    const beforeDeleteClass = JSON.stringify(state().items.filter(i => i.classId === 'class2'));
+    await window.App.classAction('class2', 'delete');
+    window.App.command('calendars');
+    click(syncButton(specific.id));
+    await waitFor('sync after deleting a class', () => !syncButton(specific.id).disabled);
+    check('deleted class feed items stay hidden after another sync',
+      !state().items.some(i => i.calendar?.feedId === specific.id) && !state().calendarUnmatched.some(e => e.feedId === specific.id));
+    click($('#calendar-close'));
+    window.App.command('undo');
+    eq('undo restores the deleted class and its feed items', JSON.stringify(state().items.filter(i => i.classId === 'class2')), beforeDeleteClass);
+    eq('undo restores the feed target', state().calendars[0].classId, 'class2');
+
+    // ------------------------------------------------------------ archive, stats and reset
+    await window.App.classAction('class2', 'archive');
+    eq('archiving a class hides its row but leaves its items intact',
+      [!!row('class2'), state().classes.find(c => c.id === 'class2').archivedAt, JSON.stringify(state().items.filter(i => i.classId === 'class2'))],
+      [false, today, beforeDeleteClass]);
+    click($('#toast-undo'));
+    check('Undo brings the archived class back to the grid', !!row('class2'));
+    await window.App.classAction('class2', 'archive');
+    await window.App.classAction('class3', 'archive');
+    window.App.command('archived-classes');
+    eq('Archived Classes lists two classes', $$('#archived-list [data-restore]').length, 2);
+    await snapThemes('12-archived-classes');
+    click($('#archived-close'));
+
+    const totalBeforeArchive = state().items.length;
+    const activeBeforeArchive = C.activeClasses(state()).length;
+    await waitFor('archive all menu enabled', async () => (await menu(['File', 'Archive All Classes…'], false)).enabled);
+    await menu(['File', 'Archive All Classes…']);
+    await waitFor('all classes archived', () => !C.activeClasses(state()).length);
+    eq('archive all leaves the usual first-run grid', [state().items.length, !!$('#new-class-input'), $('#strip').hidden, outside.hidden],
+      [totalBeforeArchive, true, true, true]);
+    eq('archive all disables itself', (await menu(['File', 'Archive All Classes…'], false)).enabled, false);
+    click($('#toast-undo'));
+    eq('one Undo restores all previously active classes', C.activeClasses(state()).length, activeBeforeArchive);
+    await menu(['File', 'Archive All Classes…']);
+    await waitFor('all classes archived again', () => !C.activeClasses(state()).length);
+    await snapThemes('13-archived-empty');
+    await menu(['File', 'Calendars…']);
+    await waitFor('paused calendar', () => calendarDlg.open && syncButton(specific.id)?.disabled);
+    check('Calendars explains why syncing is paused', $('#calendar-list').textContent.includes('Paused for archived classes'));
+    click($('#calendar-close'));
+
+    await bridge({ op: 'test.resize', width: 760, height: 420 });
+    await sleep(200);
+    await waitFor('archived menu enabled', async () => (await menu(['File', 'Archived Classes…'], false)).enabled);
+    await menu(['File', 'Archived Classes…']);
+    await waitFor('archive dialog', () => $('#archived-dlg').open);
+    check('Archived Classes fits the minimum window', dialogFits($('#archived-dlg')));
+    check('archive rows show the names, item spans and archive date', $('#archived-list').textContent.includes(state().classes[0].name) &&
+      $('#archived-list').textContent.includes('Archived ' + today) && $('#archived-list').textContent.includes('lectures'));
+    eq('Stats menu is disabled while Archives is open', (await menu(['View', 'Stats…'], false)).enabled, false);
+    click($('#archived-list [data-restore="class3"]'));
+    eq('restoring makes the class active with its edits and ticks', [!!row('class3'), find(local.id).title, find(local.id).doneAt],
+      [true, 'My imported notes', today]);
+    click($('#archived-close'));
+    window.App.command('undo');
+    check('undoing restore archives the class again', !row('class3'));
+    window.App.command('archived-classes');
+    const deleting = $('[data-delete="class0"]');
+    click(deleting);
+    await waitFor('archived class deleted', () => !state().classes.some(c => c.id === 'class0'));
+    click($('#archived-close'));
+    window.App.command('undo');
+    check('undoing permanent deletion restores the archived class', state().classes.some(c => c.id === 'class0' && c.archivedAt === today));
+
+    await bridge({ op: 'test.toolbar', id: 'stats' });
+    await waitFor('Stats toolbar dialog', () => $('#stats-dlg').open);
+    check('Stats fits the minimum window', dialogFits($('#stats-dlg')));
+    const scope = $('#stats-scope');
+    eq('stats opens in all classes scope with focus on the picker', [scope.value, document.activeElement?.id], ['all', 'stats-scope']);
+    eq('stats lists each archived class', $$('#stats-body tbody th').map(el => el.textContent), state().classes.map(c => c.name));
+    const bars = $$('#stats-body .tick-chart li');
+    eq('stats charts 12 weeks of lecture ticks', [bars.length, bars.filter(bar => $('.tick-bar', bar).style.getPropertyValue('--bar-height') !== '0%').length], [12, 8]);
+    const stat = label => $$('#stats-body dt').find(el => el.textContent === label)?.nextElementSibling?.textContent;
+    eq('stats shows the on-time rate, average and streak', [stat('Lectures on time'), stat('Average days to tick a lecture'),
+      stat('Current streak'), stat('Longest streak')], ['24 of 25 (96%)', '3.2', '4 weeks', '4 weeks']);
+    await snapThemes('14-stats-minimum');
+    await bridge({ op: 'test.resize', width: 1280, height: 760 });
+    await sleep(200);
+    await snapThemes('15-stats');
+    scope.value = 'active';
+    scope.dispatchEvent(new Event('change', { bubbles: true }));
+    check('stats active scope is empty when all classes are archived', $('#stats-body').textContent.includes('0 of 0') && !$('#stats-body table'));
+    click($('#stats-close'));
+
+    await bridge({ op: 'test.resize', width: 760, height: 420 });
+    await sleep(200);
+    window.App.command('reset');
+    const resetDialog = $('#reset-dlg'), word = $('#reset-word'), submitReset = $('#reset-submit');
+    check('Reset fits the minimum window', dialogFits(resetDialog));
+    check('reset gives counts and makes Cancel the default', resetDialog.open && submitReset.disabled &&
+      document.activeElement?.id === 'reset-cancel' && $('#reset-description').textContent.includes(totalBeforeArchive + ' items'));
+    await bridge({ op: 'test.resize', width: 1280, height: 760 });
+    await sleep(200);
+    await snapThemes('16-reset');
+    key(word, 'Enter');
+    $('#reset-form').requestSubmit();
+    check('empty reset entry does nothing', resetDialog.open && state().items.length === totalBeforeArchive);
+    const beforeReset = JSON.stringify(C.serialize(state()));
+    type(word, ' ReSeT ');
+    check('typed reset enables the destructive button', !submitReset.disabled);
+    $('#reset-form').requestSubmit();
+    await waitFor('reset saved and closed', () => !resetDialog.open && !state().classes.length);
+    const empty = await saved();
+    eq('reset writes empty collections and clears the timing start', [
+      empty.classes, empty.items, empty.calendars, empty.calendarUnmatched, empty.calendarSkipped, empty.calendarTombstones, empty.statsSince,
+    ], [[], [], [], [], [], [], undefined]);
+    eq('reset keeps appearance and view', empty.settings, JSON.parse(beforeReset).settings);
+    check('reset says how to recover the backup', $('#toast-text').textContent.includes('Use Import'));
+    click($('#toast-undo'));
+    eq('undo reset restores all saved data', JSON.stringify(C.serialize(state())), beforeReset);
+    window.App.command('redo');
+    eq('redo reset returns to an empty file', [(await saved()).items.length, state().statsSince], [0, undefined]);
+    window.App.command('undo');
 
     const chrome = await bridge({ op: 'test.chrome' });
     await bridge({ op: 'test.finish', result: { ok: failures.length === 0, checks: count, failures, chrome } });

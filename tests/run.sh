@@ -57,6 +57,10 @@ for i in range(5):
         items.append({'id': f'item-{i}-{j}', 'classId': f'class{i}', 'type': 'assignment' if i == 0 and j == 1 else 'lecture',
                       'title': 'Molecular mechanisms of gene expression and cellular regulation ' + str(j),
                       'date': date.isoformat(), 'done': j % 4 == 0, 'link': ''})
+        # Date some ticks across the Stats chart, including one late lecture.
+        if j in (0, 8, 16, 24, 32):
+            delay = 9 if (i, j) == (4, 8) else i + 1
+            items[-1]['doneAt'] = (date + datetime.timedelta(days=delay)).isoformat()
 for id, date in [('before-range', '2019-12-15'), ('after-range', '2036-01-15')]:
     items.append({'id': id, 'classId': 'class4', 'type': 'lecture', 'title': 'Imported',
                   'date': date, 'done': False, 'link': ''})

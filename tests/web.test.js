@@ -24,7 +24,8 @@ async function testWebRegressions() {
   };
   const fixture = (title, date, extra = '') => 'BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:one\nSUMMARY:' + title +
     '\nDTSTART;VALUE=DATE:' + date + '\nEND:VEVENT\n' + extra + 'END:VCALENDAR';
-  const extraEvent = (uid, date) => 'BEGIN:VEVENT\nUID:' + uid + '\nSUMMARY:Lecture\nDTSTART;VALUE=DATE:' + date + '\nEND:VEVENT\n';
+  const extraEvent = (uid, date, title = 'Lecture') => 'BEGIN:VEVENT\nUID:' + uid + '\nSUMMARY:' + title +
+    '\nDTSTART;VALUE=DATE:' + date + '\nEND:VEVENT\n';
   const seed = { classes: [{ id: 'course', name: 'Course', color: 0 }], items: [],
     settings: { view: 'timeline', theme: 'light' } };
   for (let i = 0; i < 52; i++) seed.items.push({ id: 'lecture-' + i, classId: 'course', type: 'lecture',
@@ -259,7 +260,176 @@ async function testWebRegressions() {
     await until(() => !$('#calendar-import').disabled);
     check('Repeat import reports existing events and preserves an edited item and its done state',
       $('#calendar-summary').textContent === '0 events imported · 9 already present' && state().items.length === 9 &&
-      state().items.some(i => i.id === past.id && i.title === 'My old exam' && i.done));
+      state().items.some(i => i.id === past.id && i.title === 'My old exam' && i.doneAt === C.todayISO()));
+    $('#calendar-close').click();
+
+    const className = 'A long synthetic course name that wraps in the archived class and stats dialogs';
+    await app.classAction('course', 'rename');
+    const nameInput = $('#rename-input');
+    nameInput.value = className;
+    nameInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    bridge.confirm = () => true;
+    await hooks.add('https://calendar.example.test/archive', 'course');
+    const archiveFeed = state().calendars[0].id;
+    app.openItem(null, { classId: 'course', date: C.todayISO() });
+    f.title.value = 'Tracked lecture';
+    f.done.checked = true;
+    form.requestSubmit();
+    const tracked = () => state().items.find(i => i.title === 'Tracked lecture');
+    check('Adding a done item records the tick date', tracked()?.doneAt === C.todayISO());
+    const tickDate = tracked().doneAt;
+    app.openItem(tracked().id);
+    f.link.value = 'https://example.test/tracked';
+    form.requestSubmit();
+    check('Editing a done item preserves its tick date', tracked().doneAt === tickDate);
+    await app.itemAction(tracked().id, 'toggle');
+    check('Unticking removes the tick date', !tracked().done && tracked().doneAt === undefined);
+    app.command('undo');
+    check('Undo restores the exact tick date', tracked().done && tracked().doneAt === tickDate);
+    app.command('redo');
+    check('Redo clears the tick date again', !tracked().done && tracked().doneAt === undefined);
+    app.command('undo');
+
+    app.command('archived-classes');
+    check('Archive has an empty state', $('#archived-dlg').open && $('#archived-list').textContent === 'No archived classes.');
+    check('New dialogs disable other commands', !app.command('stats') && !app.command('reset') && !app.command('calendars'));
+    $('#archived-close').click();
+
+    bridge.menu = ({ items }) => items.find(item => item.title === 'Archive Class')?.id;
+    $('.row[data-class="course"] .more').click();
+    await until(() => state().classes[0].archivedAt);
+    check('The class options menu archives the selected class', !$('.row[data-class="course"]') && tracked().doneAt === tickDate);
+    $('#toast-undo').click();
+    check('The class archive toast restores the class', !state().classes[0].archivedAt && $('.row[data-class="course"]'));
+
+    let confirmation;
+    bridge.confirm = message => { confirmation = message; return accept; };
+    const beforeArchive = JSON.stringify(C.serialize(state()));
+    const archivedItemCount = state().items.length;
+    accept = false;
+    app.command('archive-all');
+    await sleep(30);
+    check('Archive All confirms its counts and respects Cancel', confirmation.message.includes('1 class and ' + archivedItemCount + ' items') &&
+      !state().classes[0].archivedAt);
+    accept = true;
+    bridge.calendarFetch = () => new Promise(resolve => { reply = resolve; });
+    const syncingDuringArchive = hooks.sync(archiveFeed);
+    app.command('archive-all');
+    await until(() => state().classes[0].archivedAt);
+    check('Archive All hides the timeline, strip and outside list without removing items',
+      !$('.row[data-class="course"]') && $('#strip').hidden && outside.hidden && state().items.length === archivedItemCount);
+    reply({ text: fixture('Never written', '20261119') });
+    await syncingDuringArchive;
+    check('A calendar reply started before archiving is ignored', !state().items.some(i => i.title === 'Never written') && hooks.list().feeds[0].paused);
+    check('Archive All is disabled with no active classes', !app.command('archive-all'));
+    app.command('calendars');
+    check('Calendar pickers exclude archived classes and paused feeds say why', $('#calendar-form').elements.classId.options.length === 1 &&
+      $('#calendar-list').textContent.includes('Paused for archived classes') && $('[data-calendar-action="sync"]').disabled);
+    $('#calendar-close').click();
+    $('#toast-undo').click();
+    check('Undo Archive All restores the data in one step', JSON.stringify(C.serialize(state())) === beforeArchive);
+    app.command('redo');
+    app.command('archived-classes');
+    check('Archived rows show class, date span and date archived', $('#archived-list').textContent.includes(className) &&
+      $('#archived-list').textContent.includes('2019-12-15 – 9999-12-31') && $('#archived-list').textContent.includes('Archived ' + C.todayISO()));
+    $('[data-restore="course"]').click();
+    check('Restore keeps ticks and links', !state().classes[0].archivedAt && tracked().doneAt === tickDate &&
+      tracked().link === 'https://example.test/tracked');
+    $('#archived-close').click();
+    app.command('undo');
+    check('Undo Restore returns the class to archive', !!state().classes[0].archivedAt);
+    app.command('archived-classes');
+    $('[data-delete="course"]').click();
+    await until(() => !state().classes.length);
+    check('Delete removes an archived class and its items', state().items.length === 0 && $('#archived-list').textContent === 'No archived classes.');
+    $('#archived-close').click();
+    app.command('undo');
+    check('Undo Delete restores the archived class', state().classes[0].archivedAt && tracked().doneAt === tickDate);
+
+    app.command('stats');
+    const scope = $('#stats-scope');
+    check('Stats starts with all classes and labels its control', document.activeElement === scope &&
+      scope.value === 'all' && scope.labels[0].querySelector('span').textContent === 'Scope');
+    check('Stats shows totals, on-time rates, the chart and class row', $('#stats-body').textContent.includes('1 of 1 (100%)') &&
+      document.querySelectorAll('.tick-chart li').length === 12 && $('#stats-body table').textContent.includes(className));
+    const setScope = value => { scope.value = value; scope.dispatchEvent(new Event('change', { bubbles: true })); };
+    setScope('active');
+    check('Empty scope shows dashes and the tracking start', !$('#stats-body table') && $('#stats-body').textContent.includes('–') &&
+      $('#stats-body').textContent.includes(state().statsSince) && !$('#stats-body').textContent.includes('NaN'));
+    setScope('archived');
+    check('Archived scope includes the long class name', $('#stats-body table').textContent.includes(className));
+    setScope('class:course');
+    check('An individual class can be selected', $('#stats-body table tbody').rows.length === 1);
+    $('#stats-close').click();
+
+    // Reset failure, success and Undo also exercise the browser bridge payload.
+    app.command('archived-classes');
+    $('[data-restore="course"]').click();
+    $('#archived-close').click();
+    let resetPayload, failReset = true;
+    bridge.reset = payload => {
+      resetPayload = payload;
+      if (failReset) throw new Error('Backup unavailable');
+      return true;
+    };
+    app.command('reset');
+    check('Reset offers archive when there are active classes', !$('#reset-archive').hidden);
+    $('#reset-archive').click();
+    await until(() => state().classes[0].archivedAt);
+    check('The safer choice archives instead of resetting', !resetPayload && !$('#reset-dlg').open && tracked().done);
+    app.command('undo');
+
+    const syncBeforeReset = hooks.sync(archiveFeed);
+    app.command('reset');
+    const word = $('#reset-word'), resetForm = $('#reset-form');
+    check('Reset defaults to Cancel and counts the calendars', document.activeElement.id === 'reset-cancel' &&
+      $('#reset-description').textContent.includes('1 calendar'));
+    resetForm.requestSubmit();
+    check('Reset without the typed word does nothing', !resetPayload && $('#reset-submit').disabled);
+    const beforeReset = JSON.stringify(C.serialize(state()));
+    word.value = ' RESET ';
+    word.dispatchEvent(new Event('input', { bubbles: true }));
+    check('Reset accepts case and surrounding whitespace', !$('#reset-submit').disabled);
+    resetForm.requestSubmit();
+    await until(() => !$('#reset-error').hidden);
+    check('Backup failure keeps all data and explains the failure', JSON.stringify(C.serialize(state())) === beforeReset &&
+      $('#reset-error').textContent.includes('Backup unavailable'));
+    failReset = false;
+    resetForm.requestSubmit();
+    await until(() => !$('#reset-dlg').open);
+    reply({ text: fixture('Stale reset reply', '20261119') });
+    await syncBeforeReset;
+    check('Reset clears data even with an in-flight calendar reply', !state().classes.length && !state().items.length &&
+      !state().calendars.length && !state().calendarSkipped.length && !state().statsSince);
+    check('Reset sends a valid empty file and preserves settings', JSON.stringify(JSON.parse(resetPayload.current)) === beforeReset &&
+      JSON.parse(resetPayload.json).classes.length === 0 && JSON.parse(resetPayload.json).settings.theme === state().settings.theme);
+    $('#toast-undo').click();
+    check('Undo restores the entire pre-reset state', JSON.stringify(C.serialize(state())) === beforeReset);
+
+    bridge.calendarFetch = () => ({ text: fixture(className + ' lecture', '20261116') });
+    await hooks.add('https://calendar.example.test/auto-archive', '');
+    const autoFeed = state().calendars.find(feed => !feed.classId).id;
+    const syncButton = id => $('[data-calendar-action="sync"][data-id="' + id + '"]');
+    const pausedLabel = id => syncButton(id).closest('.calendar-row').textContent.includes('Paused for archived classes');
+    app.command('archive-all');
+    await until(() => !C.activeClasses(state()).length);
+    app.command('calendars');
+    check('Auto shows the paused label and disables Sync with no active classes', pausedLabel(autoFeed) && syncButton(autoFeed).disabled);
+    $('#calendar-close').click();
+    const newClass = $('#new-class-input');
+    newClass.value = 'CHEM 281';
+    newClass.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    app.command('calendars');
+    check('A different active class removes the Auto pause and enables Sync', !pausedLabel(autoFeed) && !syncButton(autoFeed).disabled);
+    check('The fixed feed still shows the pause and disables Sync', pausedLabel(archiveFeed) && syncButton(archiveFeed).disabled);
+    bridge.calendarFetch = () => ({ text: fixture('[CHEM 281] Lecture', '20261116',
+      extraEvent('new-lecture', '20261117', '[CHEM 281] New lecture') + extraEvent('unknown', '20261117')) });
+    syncButton(autoFeed).click();
+    await until(() => !syncButton(autoFeed).disabled);
+    check('Sync keeps the archived event, imports the new course lecture and shows unmatched events',
+      state().items.some(i => i.calendar?.feedId === autoFeed && i.classId === 'course' && i.title === className + ' lecture') &&
+      state().items.some(i => i.calendar?.feedId === autoFeed && i.classId === C.activeClasses(state())[0].id && i.calendar.uid === 'new-lecture') &&
+      $('#calendar-unmatched > div')?.textContent === '1 unmatched event');
     $('#calendar-close').click();
     return checks;
   } finally {

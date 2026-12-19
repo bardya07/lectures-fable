@@ -411,4 +411,190 @@ test('calendar: reconcile updates, deduplicates and preserves edits and done', (
   assert.strictEqual(state.items[0].calendar, undefined);
 });
 
+test('archive and timing dates are optional, validated and round-trip with existing fields', () => {
+  const original = state(['a', 'b'], [
+    lec('old', 'a', '2026-11-01', { done: true }),
+    lec('tracked', 'a', '2026-11-13', { done: true, doneAt: TODAY, title: 'Notes', link: 'https://example.test/notes' }),
+  ]);
+  original.classes[0].archivedAt = TODAY;
+  original.statsSince = '2026-11-01';
+  original.calendars = [{ id: 'feed', url: 'https://example.test/calendar', classId: 'a', lastSynced: '2026-11-14T12:00:00Z' }];
+  original.items[1].calendar = { feedId: 'feed', uid: 'source', occurrence: '',
+    original: { classId: 'a', type: 'lecture', title: 'Lecture', date: '2026-11-13', link: '' }, edited: ['title', 'link'] };
+  const serialized = C.serialize(original);
+  const normalized = C.normalize(JSON.parse(JSON.stringify(serialized)));
+  eq(normalized.dropped, 0);
+  eq(C.serialize(normalized), serialized);
+  eq('doneAt' in normalized.items[0], false);
+
+  const invalid = C.normalize({ ...serialized, statsSince: '2026-02-29',
+    classes: [{ ...original.classes[0], archivedAt: 7 }],
+    items: [{ ...original.items[0], doneAt: '2026-11-1' }, { ...original.items[1], done: false }],
+  });
+  eq(invalid.dropped, 4);
+  eq(invalid.statsSince, undefined);
+  eq(invalid.classes[0].archivedAt, undefined);
+  eq(invalid.items.map(it => it.doneAt), [undefined, undefined]);
+});
+
+test('archiving hides every active derivation without touching items and restore recovers them', () => {
+  const s = state(['a', 'b'], [
+    lec('historical', 'a', '2029-07-09', { done: true, doneAt: TODAY, link: 'https://example.test/week' }),
+    item('deadline', 'a', 'assignment', '2026-11-01'),
+    lec('visible', 'b', '2026-11-03'),
+  ]);
+  const original = structuredClone(s.items);
+  eq(C.archiveClasses(s, 'a', TODAY), 1);
+  eq(s.classes[0].archivedAt, TODAY);
+  eq(C.archiveClasses(s, 'a', '2026-11-15'), 0);
+  eq(C.activeClasses(s).map(c => c.id), ['b']);
+  eq(C.activeItems(s).map(it => it.id), ['visible']);
+  eq(C.upcoming(s, TODAY), []);
+  eq(C.range(s, TODAY), C.range(state(['b'], [s.items[2]]), TODAY));
+  eq([...C.compact(s, TODAY).rows.keys()], ['b']);
+  eq([...C.stats(s, TODAY).keys()], ['b']);
+  eq([...C.lectureNumbers(s).keys()], ['visible']);
+  eq(C.matchCalendarClass('A lecture', s.classes), null);
+  eq(C.markThrough(s, 'historical', TODAY), 0);
+  eq(C.markPastDone(s, 'a', TODAY), 0);
+  eq(C.removeFollowing(s, 'historical'), 0);
+  eq(C.moveItemToWeek(s, 'historical', 'b', TODAY), 0);
+  eq(C.moveItemToWeek(s, 'visible', 'a', TODAY), 0);
+  eq(C.addItem(s, lec('new', 'a', TODAY)), null);
+  eq(C.addClass(s, 'A').color, 0);
+  eq(C.restoreClass(s, 'a'), 1);
+  eq(C.restoreClass(s, 'a'), 0);
+  eq(s.items, original);
+  eq(C.upcoming(s, TODAY).map(it => it.id), ['deadline']);
+  eq(C.archiveClasses(s, null, TODAY), 3);
+  eq(C.activeClasses(s), []);
+  eq(s.items, original);
+});
+
+test('active classes reorder across archived slots in either direction', () => {
+  const s = state(['a', 'old1', 'b', 'old2', 'c'], []);
+  for (const id of ['old1', 'old2']) C.archiveClasses(s, id, TODAY);
+  eq(C.moveClass(s, 'old1', 1), 0);
+  eq(C.moveClass(s, 'a', -1), 0);
+  eq(C.moveClass(s, 'a', 1), 1);
+  eq(s.classes.map(c => c.id), ['b', 'old1', 'a', 'old2', 'c']);
+  eq(C.moveClass(s, 'c', -1), 1);
+  eq(s.classes.map(c => c.id), ['b', 'old1', 'c', 'old2', 'a']);
+});
+
+test('all core tick paths date new ticks and keep legacy and existing dates', () => {
+  const day = '2026-11-12';
+  const old = lec('old', 'a', '2026-11-01', { done: true });
+  const first = lec('first', 'a', '2026-11-02');
+  const second = lec('second', 'a', '2026-11-04');
+  const s = state(['a'], [old, first, second]);
+  C.editItem(old, { title: 'Edited', done: true }, day);
+  eq(old.doneAt, undefined);
+  C.setDone(first, true, day);
+  C.editItem(first, { title: 'Edited', done: true }, TODAY);
+  eq(first.doneAt, day);
+  C.setDone(first, false, TODAY);
+  eq([first.done, first.doneAt], [false, undefined]);
+  eq(C.markThrough(s, first.id, TODAY), 1);
+  eq(C.markPastDone(s, 'a', TODAY), 1);
+  eq(s.items.map(i => i.doneAt), [undefined, TODAY, TODAY]);
+  C.editItem(second, { done: false }, day);
+  C.editItem(second, { done: true }, day);
+  eq(second.doneAt, day);
+  eq(C.addItem(s, item('', 'a', 'exam', day, { done: true }), TODAY).doneAt, TODAY);
+  const series = C.addSeries(s, lec('', 'a', day, { done: true }), [day, TODAY, '2026-11-15'], { today: TODAY });
+  eq(series.map(i => [i.done, i.doneAt]), [[true, TODAY], [false, undefined], [false, undefined]]);
+});
+
+test('stats exclude legacy ticks and untracked overdue items and handle inclusive deadlines', () => {
+  const s = state(['a', 'b'], []);
+  let result = C.completionStats(s, '2027-01-08');
+  eq(result.onTime.lecture, { done: 0, total: 0 });
+  eq([result.averageDays, result.streak, result.ticks.length], [null, null, 12]);
+  const completed = date => ({ done: true, doneAt: date });
+  s.statsSince = '2026-12-25';
+  s.classes[1].archivedAt = '2027-01-05';
+  s.items = [
+    lec('legacy', 'a', '2026-11-03', { done: true }),
+    lec('unknown', 'a', '2026-12-24'),
+    lec('deadline', 'b', '2026-12-25', completed('2027-01-01')),
+    lec('catch-up', 'b', '2026-12-01', completed('2027-01-08')),
+    lec('expired', 'a', '2026-12-31'),
+    lec('still-open', 'a', '2027-01-01'),
+    lec('early', 'a', '2027-01-12', completed('2027-01-05')),
+    lec('clock', 'a', '2027-01-02', completed('2027-01-09')),
+    item('on-due', 'a', 'assignment', '2027-01-06', completed('2027-01-06')),
+    item('late-tick', 'b', 'assignment', '2027-01-06', completed('2027-01-07')),
+    item('overdue', 'a', 'assignment', '2027-01-07'),
+    item('due-today', 'a', 'assignment', '2027-01-08'),
+    item('exam', 'b', 'exam', '2027-01-08', completed('2027-01-08')),
+  ];
+  const original = structuredClone(s);
+  result = C.completionStats(s, '2027-01-08');
+  eq(result.totals, { lecture: { done: 5, total: 8 }, assignment: { done: 2, total: 4 }, exam: { done: 1, total: 1 } });
+  eq(result.onTime, { lecture: { done: 2, total: 4 }, assignment: { done: 1, total: 3 } });
+  eq(result.averageDays, (7 + 38 - 7) / 3);
+  eq(result.ticks.slice(-2), [{ start: '2026-12-28', count: 1 }, { start: '2027-01-04', count: 2 }]);
+  eq(result.byClass.get('b'), { lectures: { done: 2, total: 2 }, onTime: { done: 1, total: 2 } });
+  eq(C.completionStats(s, '2027-01-08', C.activeClasses(s)).totals.lecture, { done: 3, total: 6 });
+  eq(s, original);
+  C.removeClass(s, 'b');
+  eq(C.completionStats(s, '2027-01-08').totals.exam, { done: 0, total: 0 });
+});
+
+test('stats streaks span empty weeks and year boundaries and allow the current week to finish', () => {
+  const done = (id, date, doneAt = date) => lec(id, 'a', date, { done: true, doneAt });
+  const s = state(['a'], [
+    done('fall-dst', '2026-10-31', '2026-11-07'),
+    done('next', '2026-11-08', '2026-11-15'),
+    lec('late', 'a', '2026-11-19'),
+    done('end', '2026-12-31', '2027-01-02'),
+    done('start', '2027-01-04'),
+    lec('current', 'a', '2027-01-13'),
+  ]);
+  s.statsSince = '2026-10-01';
+  const report = () => C.completionStats(s, '2027-01-14');
+  eq(report().streak, { current: 2, longest: 2 });
+  eq(report().averageDays, 4);
+  C.setDone(s.items[5], true, '2027-01-14');
+  eq(report().streak, { current: 3, longest: 3 });
+  eq(report().ticks.at(-1), { start: '2027-01-11', count: 1 });
+  const spring = state(['a'], [done('spring-dst', '2027-03-13', '2027-03-15')]);
+  eq(C.completionStats(spring, '2027-03-16').averageDays, 2);
+});
+
+test('stats streak skips a mixed week while its deadline is open and breaks on day eight', () => {
+  const pending = lec('pending', 'a', '2027-01-10');
+  const s = state(['a'], [
+    lec('previous', 'a', '2026-12-31', { done: true, doneAt: '2027-01-01' }),
+    lec('on-time', 'a', '2027-01-06', { done: true, doneAt: '2027-01-07' }),
+    pending,
+    lec('recent', 'a', '2027-01-17'),
+  ]);
+  s.statsSince = '2026-12-31';
+  for (const today of ['2027-01-13', '2027-01-17']) {
+    const report = C.completionStats(s, today);
+    eq(report.streak, { current: 1, longest: 1 });
+    eq(report.onTime.lecture, { done: 2, total: 2 });
+  }
+  const expired = C.completionStats(s, '2027-01-18');
+  eq(expired.streak, { current: 0, longest: 1 });
+  eq(expired.onTime.lecture, { done: 2, total: 3 });
+  C.setDone(pending, true, '2027-01-17');
+  eq(C.completionStats(s, '2027-01-18').streak, { current: 2, longest: 2 });
+});
+
+test('a definite late lecture breaks the streak even if another lecture that week is open', () => {
+  const s = state(['a'], [
+    lec('previous', 'a', '2027-01-03', { done: true, doneAt: '2027-01-03' }),
+    lec('late', 'a', '2027-01-04', { done: true, doneAt: '2027-01-12' }),
+    lec('open', 'a', '2027-01-10'),
+    lec('current', 'a', '2027-01-12', { done: true, doneAt: '2027-01-12' }),
+  ]);
+  s.statsSince = '2027-01-03';
+  eq(C.completionStats(s, '2027-01-13').streak, { current: 1, longest: 1 });
+  s.items.reverse();
+  eq(C.completionStats(s, '2027-01-13').streak, { current: 1, longest: 1 });
+});
+
 console.log(process.exitCode ? 'core: FAILED' : 'core: ' + passed + ' checks passed');

@@ -162,13 +162,31 @@ final class Store {
 
     /// A copy of the current file, taken just before an import replaces everything.
     func backUpBeforeImport() throws {
+        try replaceAfterBackup(prefix: "before-import-")
+    }
+
+    /// Write the empty state only after keeping a copy of the previous state.
+    func reset(_ json: String, current: String) throws {
+        let replacement = Data(json.utf8)
+        let fallback = Data(current.utf8)
+        guard Store.isUsable(replacement), Store.isUsable(fallback) else { throw Failure.invalid }
+        try replaceAfterBackup(prefix: "before-reset-", replacement: replacement, fallback: fallback)
+    }
+
+    private func replaceAfterBackup(prefix: String, replacement: Data? = nil, fallback: Data? = nil) throws {
         guard !locked else { throw Failure.locked }
+        if replacement != nil { try fm.createDirectory(at: directory, withIntermediateDirectories: true) }
         guard fm.fileExists(atPath: directory.path) || lastData != nil else { return }
         try withDirectoryLock {
             let data = try currentData()
             if observedFile, data != lastData { throw Failure.changed }
-            if let data {
-                try backUp(data, to: uniqueFile(in: backups, prefix: "before-import-"), keeping: 5, prefix: "before-import-")
+            if let copy = data ?? fallback {
+                try backUp(copy, to: uniqueFile(in: backups, prefix: prefix), keeping: 5, prefix: prefix)
+            }
+            if let replacement {
+                try replacement.write(to: file, options: .atomic)
+                lastData = replacement
+                observedFile = true
             }
         }
     }

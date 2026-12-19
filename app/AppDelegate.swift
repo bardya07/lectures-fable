@@ -5,6 +5,7 @@ extension NSToolbarItem.Identifier {
     static let viewMode = NSToolbarItem.Identifier("viewMode")
     static let today = NSToolbarItem.Identifier("today")
     static let calendars = NSToolbarItem.Identifier("calendars")
+    static let stats = NSToolbarItem.Identifier("stats")
     static let add = NSToolbarItem.Identifier("add")
     static let update = NSToolbarItem.Identifier("update")
 }
@@ -25,13 +26,15 @@ struct PageState {
     var redoLabel = ""
     var textFocused = false
     var modal = false
+    var hasActiveClasses = false
 }
 
 final class MainWindow: NSWindow {
-    /// The automated checks keep the window off-screen so it never appears in front of the user.
-    var staysOffscreen = false
+    override var canBecomeKey: Bool { !Launch.isSelfTest && super.canBecomeKey }
+
+    // Preserve the requested viewport even when a test window is wider than the display.
     override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
-        staysOffscreen ? frameRect : super.constrainFrameRect(frameRect, to: screen)
+        Launch.isSelfTest ? frameRect : super.constrainFrameRect(frameRect, to: screen)
     }
 }
 
@@ -58,8 +61,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         makeWindow()
         if Launch.isSelfTest {
             selfTest = SelfTest(app: self)
-            window.staysOffscreen = true
-            window.setFrame(NSRect(x: -30000, y: -30000, width: 1280, height: 760), display: false)
+            // Keep WebKit on screen so macOS does not throttle its timers and scrolling.
+            let origin = NSScreen.main?.visibleFrame.origin ?? .zero
+            window.setFrame(NSRect(x: origin.x + 40, y: origin.y + 60, width: 1280, height: 760), display: false)
+            window.alphaValue = 0.02
+            window.ignoresMouseEvents = true
+            window.level = .floating
             window.orderFrontRegardless()
         } else {
             window.makeKeyAndOrderFront(nil)
@@ -183,6 +190,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc func newClass(_ sender: Any?) { command("new-class") }
     @objc func importData(_ sender: Any?) { command("import") }
     @objc func showCalendars(_ sender: Any?) { command("calendars") }
+    @objc func showStats(_ sender: Any?) { command("stats") }
+    @objc func showArchivedClasses(_ sender: Any?) { command("archived-classes") }
+    @objc func archiveAllClasses(_ sender: Any?) { command("archive-all") }
+    @objc func resetData(_ sender: Any?) { command("reset") }
     @objc func exportData(_ sender: Any?) { command("export") }
     @objc func showTimeline(_ sender: Any?) { command("view", "timeline") }
     @objc func showCompact(_ sender: Any?) { command("view", "compact") }
@@ -253,6 +264,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             add(m, "Import…", #selector(importData(_:)), "i", [.command, .shift], mine: true)
             add(m, "Export…", #selector(exportData(_:)), "e", [.command, .shift], mine: true)
             m.addItem(.separator())
+            add(m, "Archive All Classes…", #selector(archiveAllClasses(_:)), mine: true)
+            add(m, "Archived Classes…", #selector(showArchivedClasses(_:)), mine: true)
+            m.addItem(.separator())
+            add(m, "Reset Grod…", #selector(resetData(_:)), mine: true)
+            m.addItem(.separator())
             add(m, "Show Data in Finder", #selector(showDataInFinder(_:)), mine: true)
             m.addItem(.separator())
             add(m, "Close Window", #selector(NSWindow.performClose(_:)), "w")
@@ -274,6 +290,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             add(m, "Compact", #selector(showCompact(_:)), "2", mine: true)
             m.addItem(.separator())
             add(m, "Go to Today", #selector(goToToday(_:)), "t", mine: true)
+            add(m, "Stats…", #selector(showStats(_:)), mine: true)
             m.addItem(.separator())
             let appearance = NSMenu(title: "Appearance")
             for (title, id) in [("Match System", "system"), ("Dark", "dark"), ("Light", "light")] {
@@ -316,8 +333,11 @@ extension AppDelegate: NSMenuItemValidation, NSToolbarItemValidation {
         case #selector(chooseTheme(_:)):
             item.state = (item.representedObject as? String) == theme ? .on : .off
             return true
+        case #selector(archiveAllClasses(_:)):
+            return pageReady && !page.modal && page.hasActiveClasses && window.isVisible
         case #selector(newItem(_:)), #selector(newClass(_:)), #selector(showCalendars(_:)), #selector(importData(_:)),
-             #selector(exportData(_:)), #selector(goToToday(_:)):
+             #selector(exportData(_:)), #selector(goToToday(_:)), #selector(showArchivedClasses(_:)),
+             #selector(resetData(_:)), #selector(showStats(_:)):
             return pageReady && !page.modal && window.isVisible
         default:
             return true
@@ -333,7 +353,7 @@ extension AppDelegate: NSMenuItemValidation, NSToolbarItemValidation {
 
 extension AppDelegate: NSToolbarDelegate {
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        [.flexibleSpace, .viewMode, .flexibleSpace, .calendars, .today, .add]
+        [.flexibleSpace, .viewMode, .flexibleSpace, .calendars, .stats, .today, .add]
     }
 
     func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
@@ -369,6 +389,15 @@ extension AppDelegate: NSToolbarDelegate {
             item.isBordered = true
             item.target = self
             item.action = #selector(showCalendars(_:))
+            return item
+        case .stats:
+            let item = NSToolbarItem(itemIdentifier: identifier)
+            item.title = "Stats"
+            item.label = "Stats"
+            item.toolTip = "Stats"
+            item.isBordered = true
+            item.target = self
+            item.action = #selector(showStats(_:))
             return item
         case .today:
             let item = NSToolbarItem(itemIdentifier: identifier)

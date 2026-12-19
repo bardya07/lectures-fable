@@ -39,7 +39,7 @@
   const mondayOf = s => addDays(s, -weekday(s));
   function todayISO() {
     const d = Core.now();
-    return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate());
+    return localISO(d);
   }
 
   const dayOfMonth = s => +s.slice(8, 10);
@@ -74,7 +74,9 @@
   function readCalendarImport(source) {
     if (!source || typeof source.uid !== 'string' || typeof source.occurrence !== 'string' || !source.occurrence ||
         typeof source.classId !== 'string' || typeof source.title !== 'string' || typeof source.start !== 'string' || !source.start) return null;
-    return { uid: source.uid, occurrence: source.occurrence, classId: source.classId, title: itemTitle(source.title), start: source.start };
+    const result = { uid: source.uid, occurrence: source.occurrence, classId: source.classId, title: itemTitle(source.title), start: source.start };
+    if (source.feedOccurrence === '' || isISO(source.feedOccurrence)) result.feedOccurrence = source.feedOccurrence;
+    return result;
   }
 
   // Accepts this app's file, the original Lectures export ({classes, items}) and the
@@ -94,6 +96,7 @@
     }
     const classes = [];
     const classIds = new Set();
+    const archivedIds = new Set();
     const usedColors = new Set();
     for (const c of src.classes) {
       const name = c && ['string', 'number', 'boolean'].includes(typeof c.name) ? String(c.name).trim().slice(0, 80) : '';
@@ -101,11 +104,21 @@
       const id = typeof c.id === 'string' && c.id ? c.id : uid();
       classIds.add(id);
       const color = Number.isInteger(c.color) && c.color >= 0 && c.color < COLOR_COUNT ? c.color : null;
-      if (color !== null) usedColors.add(color);
-      classes.push({ id, name, color });
+      const cls = { id, name, color };
+      if (isISO(c.archivedAt)) {
+        cls.archivedAt = c.archivedAt;
+        archivedIds.add(id);
+      } else {
+        if (c.archivedAt != null) dropped++;
+        if (color !== null) usedColors.add(color);
+      }
+      classes.push(cls);
     }
     for (const c of classes) {
-      if (c.color === null) { c.color = nextColor(usedColors); usedColors.add(c.color); }
+      if (c.color === null) {
+        c.color = nextColor(usedColors);
+        if (!c.archivedAt) usedColors.add(c.color);
+      }
     }
 
     const items = [];
@@ -124,6 +137,9 @@
         done: it.done === true,
         link: typeof it.link === 'string' ? it.link.trim() : '',
       };
+      if (item.done && isISO(it.doneAt)) item.doneAt = it.doneAt;
+      else if (it.doneAt != null) dropped++;
+      // Provenance can outlive a subscription that was removed while its item was archived.
       const cal = it.calendar, original = cal && cal.original;
       if (cal && typeof cal.feedId === 'string' && cal.feedId && typeof cal.uid === 'string' && cal.uid &&
           typeof cal.occurrence === 'string' && original && typeof original.classId === 'string' &&
@@ -175,7 +191,7 @@
           link: typeof event.link === 'string' ? event.link : '' };
         if (event.includeNotice === true) entry.includeNotice = true;
         if (local && imported) entry.calendarImport = imported;
-        if (skipped) entry.classId = classIds.has(event.classId) ? event.classId : '';
+        if (skipped || classIds.has(event.classId)) entry.classId = classIds.has(event.classId) ? event.classId : '';
         result.push(entry);
       }
       return result;
@@ -189,19 +205,17 @@
       deleted.add(calendarKey(entry));
       calendarTombstones.push({ feedId: entry.feedId, uid: entry.uid, occurrence: entry.occurrence });
     }
-    for (const item of items) {
-      for (const field of ['calendar', 'calendarOrigin']) {
-        if (item[field] && !calendarIds.has(item[field].feedId)) { delete item[field]; dropped++; }
-      }
-    }
-    const calendarUnmatched = calendarEntries(src.calendarUnmatched, false).filter(e => !deleted.has(calendarKey(e)));
-    const calendarSkipped = calendarEntries(src.calendarSkipped, true).filter(e => !deleted.has(calendarKey(e)));
+    const keepEntry = e => archivedIds.has(e.classId) || !deleted.has(calendarKey(e));
+    const calendarUnmatched = calendarEntries(src.calendarUnmatched, false).filter(keepEntry);
+    const calendarSkipped = calendarEntries(src.calendarSkipped, true).filter(keepEntry);
+    const statsSince = isISO(src.statsSince) ? src.statsSince : undefined;
+    if (!statsSince && src.statsSince != null) dropped++;
     return { classes, settings, calendars, calendarTombstones,
       items: items.filter(item => {
         const source = item.calendar || item.calendarOrigin;
-        return !source || !deleted.has(calendarKey(source));
+        return archivedIds.has(item.classId) || !source || !deleted.has(calendarKey(source));
       }),
-      calendarUnmatched, calendarSkipped, dropped };
+      calendarUnmatched, calendarSkipped, ...(statsSince ? { statsSince } : {}), dropped };
   }
 
   function nextColor(used) {
@@ -212,14 +226,21 @@
   function serialize(state) {
     return { app: 'lectures-fable', version: 1, classes: state.classes, items: state.items, settings: state.settings,
       calendars: state.calendars || [], calendarUnmatched: state.calendarUnmatched || [], calendarSkipped: state.calendarSkipped || [],
-      calendarTombstones: state.calendarTombstones || [] };
+      calendarTombstones: state.calendarTombstones || [], ...(state.statsSince ? { statsSince: state.statsSince } : {}) };
   }
 
   // ---------------------------------------------------------------- derived facts
+  const activeClasses = state => state.classes.filter(c => !c.archivedAt);
+  const activeClass = (state, id) => state.classes.find(c => c.id === id && !c.archivedAt);
+  function activeItems(state) {
+    const ids = new Set(activeClasses(state).map(c => c.id));
+    return state.items.filter(it => ids.has(it.classId));
+  }
+
   function lectureNumbers(state) {
     const counts = new Map();
     const nums = new Map();
-    for (const it of sorted(state.items)) {
+    for (const it of sorted(activeItems(state))) {
       if (it.type !== 'lecture') continue;
       const n = (counts.get(it.classId) || 0) + 1;
       counts.set(it.classId, n);
@@ -243,7 +264,7 @@
 
   function stats(state, today) {
     const out = new Map();
-    for (const c of state.classes) {
+    for (const c of activeClasses(state)) {
       out.set(c.id, { lectures: 0, done: 0, behind: 0, late: 0, firstBehind: null, nextDeadline: null, nextLecture: null });
     }
     for (const it of sorted(state.items)) {
@@ -262,9 +283,71 @@
     return out;
   }
 
+  function completionStats(state, today, classes = state.classes) {
+    const count = () => ({ done: 0, total: 0 });
+    const totals = Object.fromEntries(TYPES.map(type => [type, count()]));
+    const onTime = { lecture: count(), assignment: count() };
+    const byClass = new Map(classes.map(cls => [cls.id, { lectures: count(), onTime: count() }]));
+    const currentWeek = dayNum(mondayOf(today));
+    const ticks = Array.from({ length: 12 }, (_, i) => ({ start: toISO(currentWeek - (11 - i) * 7), count: 0 }));
+    const weeks = new Map();
+    let tickDays = 0, tickCount = 0;
+    for (const item of state.items) {
+      const cls = byClass.get(item.classId);
+      if (!cls) continue;
+      const lecture = item.type === 'lecture';
+      const total = totals[item.type];
+      total.total++;
+      if (item.done) total.done++;
+      if (lecture) {
+        cls.lectures.total++;
+        if (item.done) cls.lectures.done++;
+      }
+      if (item.type === 'exam') continue;
+
+      const tracked = item.done && item.doneAt && item.doneAt <= today;
+      if (item.done ? !tracked : (!state.statsSince || item.date < state.statsSince)) continue;
+      const windowDays = lecture ? 7 : 0;
+      const elapsed = diffDays(tracked ? item.doneAt : today, item.date);
+      const timely = tracked && elapsed <= windowDays;
+      const decided = tracked || elapsed > windowDays;
+      if (decided) {
+        const rate = onTime[item.type];
+        rate.total++;
+        if (timely) rate.done++;
+        if (lecture) {
+          cls.onTime.total++;
+          if (timely) cls.onTime.done++;
+        }
+      }
+      if (!lecture) continue;
+      if (tracked) {
+        tickDays += elapsed;
+        tickCount++;
+        const index = 11 + (dayNum(mondayOf(item.doneAt)) - currentWeek) / 7;
+        if (index >= 0) ticks[index].count++;
+      }
+      const week = dayNum(mondayOf(item.date));
+      if (week > currentWeek) continue;
+      const outcome = weeks.get(week) || { failed: false, open: false };
+      outcome.failed ||= decided && !timely;
+      outcome.open ||= !decided;
+      weeks.set(week, outcome);
+    }
+
+    let current = 0, longest = 0;
+    for (const [week, { failed, open }] of [...weeks].sort(([a], [b]) => a - b)) {
+      if (failed) {
+        if (week < currentWeek) current = 0;
+      } else if (!open) longest = Math.max(longest, ++current);
+    }
+    return { totals, onTime, byClass, ticks, tickCount, averageDays: tickCount ? tickDays / tickCount : null,
+      streak: onTime.lecture.total ? { current, longest } : null };
+  }
+
   // Unfinished assignments (including overdue ones) and exams that have not happened yet.
   function upcoming(state, today, limit) {
-    const list = sorted(state.items).filter(it => it.type !== 'lecture' && !it.done && (it.date >= today || it.type === 'assignment'));
+    const list = sorted(activeItems(state)).filter(it => it.type !== 'lecture' && !it.done && (it.date >= today || it.type === 'assignment'));
     return limit ? list.slice(0, limit) : list;
   }
 
@@ -272,7 +355,7 @@
     const clamp = d => (d < RANGE_MIN ? RANGE_MIN : d > RANGE_MAX ? RANGE_MAX : d);
     let lo = RANGE_START;
     let hi = RANGE_END;
-    for (const it of state.items) {
+    for (const it of activeItems(state)) {
       const d = clamp(it.date);
       if (d < lo) lo = d;
       if (d > RANGE_END) { const e = clamp(addDays(d, 7)); if (e > hi) hi = e; } // one spare week after the last item
@@ -425,10 +508,11 @@
     return winners.length === 1 ? winners[0] : 'lecture';
   }
 
-  function matchCalendarClass(summary, classes) {
+  function matchCalendarClass(summary, classes, includeArchived = false) {
     const canonical = s => String(s || '').normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{M}\p{N}]+/gu, ' ').trim();
     const codes = s => (canonical(s).match(/\b[a-z]{2,8}\s*\d{2,4}[a-z]?\b/g) || []).map(code => code.replace(/\s/g, ''));
-    const candidates = (classes || []).map(c => ({ id: c.id, name: canonical(c.name), codes: codes(c.name) }));
+    const candidates = (classes || []).filter(c => includeArchived || !c.archivedAt)
+      .map(c => ({ id: c.id, name: canonical(c.name), codes: codes(c.name) }));
     const title = String(summary || '').replace(/\[[^\]]*\]/g, bracket =>
       bracket.replace(/\b([a-z]+\s*\d{2,4}[a-z]?)\s+[a-z]\d{2,4}\b/gi, '$1'));
     const matchCode = list => {
@@ -459,7 +543,7 @@
     return 0;
   }
 
-  function parseICS(text, strict, unsupported, { fileImport = false } = {}) {
+  function parseICS(text, strict, unsupported, { fileImport = false, sync = false } = {}) {
     const lines = String(text || '').trim().replace(/\r\n[ \t]|\n[ \t]|\r[ \t]/g, '').split(/\r\n|\n|\r/);
     if (strict && (!/^BEGIN:VCALENDAR$/i.test(lines[0]) || !/^END:VCALENDAR$/i.test(lines[lines.length - 1]))) {
       throw new Error('Invalid calendar file.');
@@ -537,8 +621,10 @@
           allDay: !spec.time, recurring: recurring || !!original, duration, status: value('STATUS') });
         const event = { uid: uidValue, title: itemTitle(title), date, link,
           occurrence: original ? original.day : recurring ? day : '', type };
+        if (sync) event.sourceStart = original ? importStart(original, original.day) : importStart(spec, day);
         if (fileImport) {
           event.start = importStart(spec, day);
+          event.feedOccurrence = event.occurrence;
           event.occurrence = original ? importStart(original, original.day) : event.start;
         }
         if (original && uidValue) {
@@ -708,7 +794,7 @@
   // Compact view: every class's lectures in order, split at today so rows line up on "now".
   function compact(state, today) {
     const rows = new Map();
-    for (const c of state.classes) rows.set(c.id, { past: [], future: [] });
+    for (const c of activeClasses(state)) rows.set(c.id, { past: [], future: [] });
     for (const it of sorted(state.items)) {
       const r = it.type === 'lecture' && rows.get(it.classId);
       if (r) (it.date < today ? r.past : r.future).push(it);
@@ -724,13 +810,13 @@
 
   // ---------------------------------------------------------------- edits (mutate state, return a count)
   function classLectures(state, classId) {
-    return sorted(state.items).filter(it => it.classId === classId && it.type === 'lecture');
+    return activeClass(state, classId) ? sorted(state.items.filter(it => it.classId === classId && it.type === 'lecture')) : [];
   }
 
   function addClass(state, name) {
     name = String(name || '').trim().slice(0, 80);
     if (!name) return null;
-    const c = { id: uid(), name, color: nextColor(new Set(state.classes.map(x => x.color))) };
+    const c = { id: uid(), name, color: nextColor(new Set(activeClasses(state).map(x => x.color))) };
     state.classes.push(c);
     return c;
   }
@@ -738,17 +824,41 @@
   const calendarKey = entry => JSON.stringify([entry.feedId, entry.uid, entry.occurrence]);
 
   function calendarClass(classes, feed, title) {
-    return classes.some(c => c.id === feed.classId) ? feed.classId : matchCalendarClass(title, classes);
+    const fixed = classes.find(c => c.id === feed.classId);
+    return fixed ? (fixed.archivedAt ? null : fixed.id) : matchCalendarClass(title, classes);
+  }
+
+  function archiveClasses(state, classId, today = todayISO()) {
+    const classes = activeClasses(state).filter(c => classId == null || c.id === classId);
+    const ids = new Set(classes.map(c => c.id));
+    const feeds = new Map((state.calendars || []).map(feed => [feed.id, feed]));
+    for (const entry of [...(state.calendarUnmatched || []), ...(state.calendarSkipped || [])]) {
+      const owner = entry.classId || calendarClass(state.classes, feeds.get(entry.feedId) || entry, entry.title);
+      if (ids.has(owner)) entry.classId = owner;
+    }
+    for (const cls of classes) cls.archivedAt = today;
+    return classes.length;
+  }
+
+  function restoreClass(state, classId) {
+    const cls = state.classes.find(c => c.id === classId && c.archivedAt);
+    if (!cls) return 0;
+    delete cls.archivedAt;
+    return 1;
   }
 
   // Only explicit user deletions suppress a feed occurrence. Upstream removals can return.
   function removeItems(state, matches, occurrences = []) {
     const deleted = new Set((state.calendarTombstones || []).map(calendarKey));
     const newlyDeleted = new Set();
+    const feeds = state.calendars && new Set(state.calendars.map(feed => feed.id));
+    const archived = new Set(state.classes.filter(c => c.archivedAt).map(c => c.id));
+    const protectedKeys = new Set(state.items.filter(item => archived.has(item.classId) && !matches(item))
+      .map(item => item.calendar || item.calendarOrigin).filter(Boolean).map(calendarKey));
     function suppress(cal) {
-      if (!cal?.feedId) return;
+      if (!cal?.feedId || (feeds && !feeds.has(cal.feedId))) return;
       const key = calendarKey(cal);
-      if (deleted.has(key)) return;
+      if (deleted.has(key) || protectedKeys.has(key)) return;
       (state.calendarTombstones ||= []).push({ feedId: cal.feedId, uid: cal.uid, occurrence: cal.occurrence });
       deleted.add(key);
       newlyDeleted.add(key);
@@ -763,6 +873,7 @@
     if (newlyDeleted.size) {
       // Keep surviving rows as local items when their feed occurrence is suppressed.
       for (const item of state.items) {
+        if (archived.has(item.classId)) continue;
         const source = item.calendar || item.calendarOrigin;
         if (source && newlyDeleted.has(calendarKey(source))) {
           delete item.calendar;
@@ -776,12 +887,16 @@
   }
 
   function removeClass(state, classId) {
-    if (!state.classes.some(c => c.id === classId)) return 0;
+    const cls = state.classes.find(c => c.id === classId);
+    if (!cls) return 0;
     const feeds = new Map((state.calendars || []).map(feed => [feed.id, feed]));
     const occurrences = [];
     for (const entry of [...(state.calendarSkipped || []), ...(state.calendarUnmatched || [])]) {
       const feed = feeds.get(entry.feedId);
-      if (feed && (entry.classId === classId || calendarClass(state.classes, feed, entry.title) === classId)) occurrences.push(entry);
+      if (!feed) continue;
+      const owner = calendarClass(state.classes, feed, entry.title);
+      if (entry.classId === classId || feed.classId === classId || owner === classId ||
+          (!owner && !entry.classId && cls.archivedAt && matchCalendarClass(entry.title, [cls], true))) occurrences.push(entry);
     }
     for (const item of state.items) {
       if (item.calendar?.original.classId === classId) occurrences.push(item.calendar);
@@ -790,20 +905,38 @@
     const before = state.classes.length;
     state.classes = state.classes.filter(c => c.id !== classId);
     for (const feed of state.calendars || []) if (feed.classId === classId) feed.classId = '';
-    for (const note of state.calendarSkipped || []) if (note.classId === classId) note.classId = '';
+    for (const entry of [...(state.calendarSkipped || []), ...(state.calendarUnmatched || [])]) if (entry.classId === classId) entry.classId = '';
     return before - state.classes.length;
   }
 
   function moveClass(state, classId, delta) {
-    const i = state.classes.findIndex(c => c.id === classId);
+    const slots = state.classes.flatMap((c, i) => c.archivedAt ? [] : [i]);
+    const i = slots.findIndex(index => state.classes[index].id === classId);
     const j = i + delta;
-    if (i < 0 || j < 0 || j >= state.classes.length) return 0;
-    const [c] = state.classes.splice(i, 1);
-    state.classes.splice(j, 0, c);
+    if (i < 0 || j < 0 || j >= slots.length || i === j) return 0;
+    const active = activeClasses(state);
+    const [c] = active.splice(i, 1);
+    active.splice(j, 0, c);
+    for (let index = 0; index < slots.length; index++) state.classes[slots[index]] = active[index];
     return 1;
   }
 
-  function editItem(item, values) {
+  function setDone(item, done, today = todayISO()) {
+    if (done && !item.done) item.doneAt = today;
+    if (!done) delete item.doneAt;
+    item.done = done;
+  }
+
+  function addItem(state, values, today = todayISO()) {
+    if (!activeClass(state, values.classId)) return null;
+    const item = { ...values, id: uid(), done: false };
+    delete item.doneAt;
+    setDone(item, !!values.done, today);
+    state.items.push(item);
+    return item;
+  }
+
+  function editItem(item, values, today = todayISO()) {
     if (item.calendar) {
       const edited = new Set(item.calendar.edited || []);
       for (const field of CALENDAR_FIELDS) {
@@ -811,13 +944,15 @@
       }
       if (edited.size) item.calendar.edited = Array.from(edited);
     }
-    Object.assign(item, values);
+    const { done, ...fields } = values;
+    if (done !== undefined) setDone(item, done, today);
+    Object.assign(item, fields);
   }
 
   // Move to the same weekday in the target week, optionally changing class.
   function moveItemToWeek(state, id, classId, week) {
     const it = state.items.find(x => x.id === id);
-    if (!it || !state.classes.some(c => c.id === classId) || !isISO(week)) return 0;
+    if (!it || !activeClass(state, it.classId) || !activeClass(state, classId) || !isISO(week)) return 0;
     const date = addDays(mondayOf(week), weekday(it.date));
     if (it.classId === classId && it.date === date) return 0;
     editItem(it, { classId, date });
@@ -826,46 +961,46 @@
 
   // Lectures never double up on a day. Named assignment series use the existing numbered titles.
   function addSeries(state, base, dates, opt) {
+    if (!activeClass(state, base.classId)) return [];
     const taken = new Set(state.items.filter(it => it.classId === base.classId && it.type === 'lecture').map(it => it.date));
     const added = [];
     for (const date of dates) {
       if (base.type === 'lecture' && taken.has(date)) continue;
       const suffix = ' ' + (added.length + 1);
-      const item = Object.assign({}, base, {
-        id: uid(),
+      const item = addItem(state, { ...base,
         title: base.type === 'assignment' && base.title ? base.title.slice(0, 200 - suffix.length) + suffix : base.title,
         date,
         done: !!(base.done && opt && date < opt.today),
-      });
+      }, opt?.today);
       taken.add(date);
-      state.items.push(item);
       added.push(item);
     }
     return added;
   }
 
-  function markThrough(state, id) {
+  function markThrough(state, id, today = todayISO()) {
     const it = state.items.find(x => x.id === id);
     if (!it || it.type !== 'lecture') return 0;
     let n = 0;
     for (const lec of classLectures(state, it.classId)) {
-      if (!lec.done) { lec.done = true; n++; }
+      if (!lec.done) { setDone(lec, true, today); n++; }
       if (lec.id === id) break;
     }
     return n;
   }
 
   function markPastDone(state, classId, today) {
+    if (!activeClass(state, classId)) return 0;
     let n = 0;
     for (const it of state.items) {
-      if (it.classId === classId && it.type === 'lecture' && !it.done && it.date < today) { it.done = true; n++; }
+      if (it.classId === classId && it.type === 'lecture' && !it.done && it.date < today) { setDone(it, true, today); n++; }
     }
     return n;
   }
 
   function removeFollowing(state, id, approved) {
     const it = state.items.find(x => x.id === id);
-    if (!it || it.type !== 'lecture') return 0;
+    if (!it || it.type !== 'lecture' || !activeClass(state, it.classId)) return 0;
     const list = classLectures(state, it.classId);
     const gone = new Set(list.slice(list.findIndex(x => x.id === id)).map(x => x.id));
     return removeItems(state, x => gone.has(x.id) && (!approved || approved.has(x.id)));
@@ -889,8 +1024,9 @@
   Object.assign(Core, {
     TYPES, CALENDAR_FIELDS, VIEWS, THEMES, RANGE_START, RANGE_END, RANGE_MIN, RANGE_MAX, COLOR_COUNT, WEEKDAYS,
     isISO, addDays, diffDays, weekday, mondayOf, todayISO, dayOfMonth, fmtDay, fmtShort, fmtMedium, relative,
-    uid, sorted, normalize, serialize, lectureNumbers, status, title, stats, upcoming, range, outsideRange, months, recurrence,
+    uid, sorted, normalize, serialize, lectureNumbers, status, title, stats, completionStats, upcoming, range, outsideRange, months, recurrence,
     weekIndex, weekDate, layoutWeeks, layoutRow, compact, classLectures, addClass, removeClass, moveClass, moveItemToWeek, addSeries, markThrough, markPastDone,
+    activeClasses, activeClass, activeItems, archiveClasses, restoreClass, setDone, addItem,
     editItem, removeItems, removeFollowing, normalizeLink, linkLabel, parseICS, calendarType, calendarClass, matchCalendarClass,
   });
 

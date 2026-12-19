@@ -44,6 +44,7 @@ struct StoreMigrationTests {
         try expectContents(Data(original.utf8), at: legacyFile)
         try testWriters(in: base.appendingPathComponent("writers"), original: original, updated: updated)
         try testBackups(in: base.appendingPathComponent("snapshots"), original: original)
+        try testReset(in: base.appendingPathComponent("reset"))
         let encoded = Store(applicationSupportDirectory: base.appendingPathComponent("encoded"))
         try fm.createDirectory(at: encoded.directory, withIntermediateDirectories: true)
         for (prefix, encoding): ([UInt8], String.Encoding) in [([0xef, 0xbb, 0xbf], .utf8), ([0xff, 0xfe], .utf16LittleEndian)] {
@@ -68,7 +69,7 @@ struct StoreMigrationTests {
         let migrated = Store(applicationSupportDirectory: backupsOnly)
         try expectContents(backupData, at: migrated.backups.appendingPathComponent("old.json"))
         precondition(migrated.load() == nil)
-        print("Store migration, competing writers, quarantine and backup retention tests passed.")
+        print("Store migration, competing writers, quarantine, reset and backup retention tests passed.")
     }
 
     private static func testWriters(in base: URL, original: String, updated: String) throws {
@@ -138,5 +139,72 @@ struct StoreMigrationTests {
     private static func expectContents(_ expected: Data, at url: URL) throws {
         let contents = try Data(contentsOf: url)
         precondition(contents == expected, "Unexpected contents at \(url.path)")
+    }
+
+    private static func testReset(in base: URL) throws {
+        let fm = FileManager.default
+        let legacy = base.appendingPathComponent("Lectures Fable", isDirectory: true)
+        let original = #"{"classes":[{"id":"a","name":"Course","archivedAt":"2026-11-18"}],"items":[]}"#
+        let empty = #"{"classes":[],"items":[],"calendars":[],"calendarUnmatched":[],"calendarSkipped":[],"calendarTombstones":[],"settings":{"view":"compact","theme":"dark"}}"#
+        try fm.createDirectory(at: legacy, withIntermediateDirectories: true)
+        try Data(original.utf8).write(to: legacy.appendingPathComponent("data.json"))
+        let store = Store(applicationSupportDirectory: base)
+        precondition(store.load() == original)
+        var imports = [String]()
+        var resets = [String]()
+        for i in 0..<7 {
+            let imported = #"{"classes":[],"items":[],"importFixture":"# + String(i) + "}"
+            let current = #"{"classes":[{"id":"a","name":"Course"}],"items":[],"resetFixture":"# + String(i) + "}"
+            try store.save(imported)
+            try store.backUpBeforeImport()
+            try store.save(current)
+            try store.reset(empty, current: original)
+            try expectContents(Data(empty.utf8), at: store.file)
+            imports.append(imported)
+            resets.append(current)
+        }
+        func copies(_ prefix: String) throws -> [String] {
+            let files = try fm.contentsOfDirectory(at: store.backups, includingPropertiesForKeys: nil)
+            return try files.filter { $0.lastPathComponent.hasPrefix(prefix) }.map { try Store.readBackup(at: $0) }
+        }
+        let importCopies = try copies("before-import-")
+        let resetCopies = try copies("before-reset-")
+        precondition(importCopies.count == 5 && Set(importCopies) == Set(imports.suffix(5)))
+        precondition(resetCopies.count == 5 && Set(resetCopies) == Set(resets.suffix(5)),
+                     "Reset keeps the five most recent checked copies of data.json")
+
+        // Force a fresh daily backup and retention pass.
+        for file in try fm.contentsOfDirectory(at: store.backups, includingPropertiesForKeys: nil)
+            where file.lastPathComponent.hasPrefix("data-") { try fm.removeItem(at: file) }
+        for i in 1...16 {
+            let daily = String(format: "data-2000-01-%02d.json", i)
+            try Data(original.utf8).write(to: store.backups.appendingPathComponent(daily))
+        }
+        let reopened = Store(applicationSupportDirectory: base)
+        precondition(reopened.load() == empty, "Reset must leave a data file so legacy migration cannot run again")
+        let dailyCopies = try copies("data-")
+        let importsAfterDaily = try copies("before-import-")
+        let resetsAfterDaily = try copies("before-reset-")
+        precondition(dailyCopies.count == 14 && Set(importsAfterDaily) == Set(importCopies) && Set(resetsAfterDaily) == Set(resetCopies))
+
+        try store.save(original)
+        do { try reopened.reset(empty, current: empty); preconditionFailure("Reset an externally changed file") }
+        catch Store.Failure.changed { }
+        try expectContents(Data(original.utf8), at: store.file)
+
+        let failing = Store(applicationSupportDirectory: base.appendingPathComponent("unwritable-backups"))
+        try failing.save(original)
+        try Data("file in place of Backups directory".utf8).write(to: failing.backups)
+        do { try failing.reset(empty, current: original); preconditionFailure("Reset succeeded without a backup") }
+        catch { }
+        try expectContents(Data(original.utf8), at: failing.file)
+
+        let fresh = Store(applicationSupportDirectory: base.appendingPathComponent("fresh"))
+        precondition(fresh.load() == nil)
+        try fresh.reset(empty, current: empty)
+        try expectContents(Data(empty.utf8), at: fresh.file)
+        let freshCopies = try fm.contentsOfDirectory(at: fresh.backups, includingPropertiesForKeys: nil)
+        precondition(freshCopies.count == 1 && freshCopies[0].lastPathComponent.hasPrefix("before-reset-"))
+        try expectContents(Data(empty.utf8), at: freshCopies[0])
     }
 }

@@ -218,6 +218,177 @@ function testRecurrence() {
   ])), true).map(e => e.date), ['9999-12-24', '9999-12-31']);
 }
 
+async function testArchivedCalendars() {
+  const old = vevent('[AST 441] Lecture', timed, 'owned');
+  const removed = vevent('[AST 441] Assignment', allDay, 'removed');
+  const notice = vevent('[AST 441] Lecture cancelled', allDay, 'notice');
+  const active = vevent('[PHY 567] Lecture', timed, 'active');
+  const unmatched = vevent('Unmatched assignment', timed, 'unmatched');
+  const newer = vevent('[AST 441] New lecture', allDay, 'new');
+  const newActive = vevent('[PHY 567] New exam', timed, 'new-active');
+  const changed = vevent('[AST 441] Updated lecture', ['DTSTART;VALUE=DATE:20261119'], 'owned');
+  let state = C.normalize({ classes: [{ id: 'old', name: 'AST 441' }, { id: 'active', name: 'PHY 567' }], items: [] });
+  let text = calendar(old, removed, notice, active, unmatched);
+  let fetches = 0, writes = 0, respond = () => ({ text });
+  const controller = Calendar.createController({
+    state: () => state, snapshot: () => JSON.stringify(C.serialize(state)),
+    changed: () => { writes++; }, persist: () => { writes++; }, call: () => { fetches++; return respond(); },
+  });
+  await controller.add('https://example.test/auto', '');
+  const [auto] = state.calendars;
+  const item = state.items.find(i => i.calendar.uid === 'owned');
+  C.editItem(item, { title: 'My notes', link: 'https://example.test/notes', done: true }, '2026-11-18');
+  C.removeItems(state, i => i.calendar.uid === 'removed');
+  C.archiveClasses(state, 'old', '2026-11-18');
+  const archived = structuredClone(item);
+  const savedNotice = structuredClone(state.calendarSkipped[0]);
+  text = calendar(changed, removed, newer, active, newActive, unmatched);
+  await controller.sync(auto.id);
+  assert.deepEqual(state.items.find(i => i.id === item.id), archived);
+  assert.deepEqual(state.calendarSkipped, [savedNotice]);
+  assert.deepEqual(controller.list().skipped, []);
+  assert.equal(controller.list().unmatched, 1);
+  assert.ok(state.items.some(i => i.calendar.uid === 'new-active'));
+  assert.ok(state.items.every(i => !['new', 'removed'].includes(i.calendar.uid)));
+  assert.equal(state.calendarTombstones.length, 1);
+  assert.throws(() => controller.assign('old'), /Choose a class/);
+  controller.importNotice(savedNotice.feedId, savedNotice.uid, savedNotice.occurrence);
+  assert.deepEqual(state.calendarSkipped, [savedNotice]);
+  controller.assign('active');
+  assert.equal(state.items.find(i => i.calendar.uid === 'unmatched').classId, 'active');
+  const importResult = await controller.importFile('active');
+  assert.equal(importResult.alreadyPresent, 2, 'File import respects archived ownership and tombstones even with a fixed picker');
+  assert.equal(state.items.filter(i => i.calendar?.uid === 'owned' || i.calendarImport?.uid === 'owned').length, 1);
+
+  state = C.normalize(JSON.parse(JSON.stringify(C.serialize(state))));
+  const next = C.addClass(state, 'AST 441');
+  text = calendar(changed, removed, active, unmatched, vevent('[AST 441] Later term', allDay, 'later'));
+  await controller.sync(auto.id);
+  assert.deepEqual(state.items.find(i => i.id === item.id), archived);
+  assert.ok(state.items.some(i => i.calendar?.uid === 'later' && i.classId === next.id));
+
+  C.restoreClass(state, 'old');
+  await controller.sync(auto.id);
+  const restored = state.items.find(i => i.id === item.id);
+  assert.deepEqual([restored.date, restored.title, restored.link, restored.doneAt],
+    ['2026-11-19', 'My notes', 'https://example.test/notes', '2026-11-18']);
+  assert.equal(restored.classId, 'old', 'Existing feed items stay with their restored class when a new class has the same name');
+
+  text = calendar(vevent('Lecture without a code', timed, 'fixed'), vevent('No class today', allDay, 'fixed-notice'));
+  await controller.add('https://example.test/fixed', 'old');
+  const fixed = state.calendars[1];
+  const fixedItem = state.items.find(i => i.calendar?.uid === 'fixed');
+  state.calendarUnmatched.push({ feedId: fixed.id, uid: 'pending-fixed', occurrence: '', type: 'lecture', title: 'Pending',
+    date: '2026-11-17', link: '' });
+  const previousFetches = fetches;
+  C.archiveClasses(state, 'old', '2026-11-18');
+  assert.equal(controller.list().feeds[1].paused, true);
+  assert.equal(controller.list().unmatched, 0);
+  controller.assign('active');
+  assert.ok(state.calendarUnmatched.some(e => e.uid === 'pending-fixed'));
+  await controller.sync(fixed.id);
+  assert.equal(fetches, previousFetches, 'A fixed archived feed skips the fetch');
+
+  C.restoreClass(state, 'old');
+  let reply;
+  respond = () => new Promise(resolve => { reply = resolve; });
+  const waiting = controller.sync(fixed.id);
+  C.archiveClasses(state, 'old', '2026-11-18');
+  controller.invalidate();
+  C.restoreClass(state, 'old');
+  const previousWrites = writes, before = JSON.stringify(C.serialize(state));
+  reply({ text: calendar() });
+  await waiting;
+  assert.equal(writes, previousWrites);
+  assert.equal(JSON.stringify(C.serialize(state)), before, 'An old reply stays invalid after a restore');
+  respond = () => ({ text });
+  text = calendar(vevent('Updated fixed lecture', allDay, 'fixed'));
+  await controller.sync(fixed.id);
+  assert.equal(state.items.find(i => i.id === fixedItem.id).title, 'Updated fixed lecture');
+
+  respond = () => new Promise(resolve => { reply = resolve; });
+  const waitingOnReset = controller.sync(fixed.id);
+  controller.invalidate();
+  state = C.normalize({ classes: [], items: [] });
+  reply({ text });
+  await waitingOnReset;
+  assert.deepEqual([state.classes, state.items, state.calendars], [[], [], []]);
+}
+
+async function testArchivedAutoAndFileOwnership() {
+  const state = C.normalize({ classes: [{ id: 'old', name: 'AST 441' }], items: [] });
+  const series = vevent('[AST 441] Lecture series', weekly, 'series');
+  const dropIn = vevent('[AST 441] Drop-in', timed, '').replace('UID:\r\n', '');
+  let text = calendar(series), fetches = 0;
+  const controller = Calendar.createController({
+    state: () => state, snapshot: () => JSON.stringify(state), changed() {},
+    call: () => { fetches++; return { text }; },
+  });
+  await controller.add('https://example.test/archived-auto', '');
+  const [auto] = state.calendars;
+  C.archiveClasses(state, null, '2026-11-20');
+  assert.equal(controller.list().feeds[0].paused, true);
+  await controller.syncAll();
+  assert.equal(fetches, 1, 'An Auto feed skips the fetch when all classes are archived');
+
+  const archived = structuredClone(state.items);
+  const other = C.addClass(state, 'PHY 567');
+  assert.equal(controller.list().feeds[0].paused, false);
+  text = calendar(series.replace('Lecture series', 'Updated lecture series'),
+    vevent('[AST 441] Extra lecture', allDay, 'extra-old'), vevent('[PHY 567] Lecture', timed, 'new-course'),
+    vevent('Unknown lecture', timed, 'unknown'));
+  await controller.syncAll();
+  assert.equal(fetches, 2, 'An Auto feed resumes when a different class is added');
+  assert.deepEqual(state.items.filter(i => i.classId === 'old'), archived);
+  assert.deepEqual(state.items.filter(i => i.classId !== 'old').map(i => [i.calendar.uid, i.classId]), [['new-course', other.id]]);
+  assert.deepEqual(state.calendarUnmatched.map(e => e.uid), ['unknown']);
+  assert.equal(controller.list().unmatched, 1);
+
+  text = calendar(series);
+  assert.equal((await controller.importFile(other.id)).alreadyPresent, 2, 'Recurring identities cross from subscriptions to file imports');
+  const later = C.addClass(state, 'AST 441');
+  assert.equal(controller.list().feeds[0].paused, false);
+  text = calendar(series, vevent('[AST 441] New term', timed, 'fresh'));
+  await controller.sync(auto.id);
+  assert.equal(state.items.filter(i => i.calendar.uid === 'series').length, 2);
+  assert.equal(state.items.find(i => i.calendar.uid === 'fresh').classId, later.id);
+
+  text = calendar(dropIn, vevent('[PHY 567] Local series', weekly, 'local-series'));
+  const first = await controller.importFile(other.id);
+  assert.equal(first.added, 3);
+  const edited = state.items.find(i => i.calendarImport?.uid === 'local-series');
+  C.editItem(edited, { title: 'Local notes', done: true }, '2026-11-20');
+  C.archiveClasses(state, other.id, '2026-11-21');
+  const before = JSON.stringify(C.serialize(state));
+  assert.equal((await controller.importFile(later.id)).alreadyPresent, 3);
+  assert.equal(JSON.stringify(C.serialize(state)), before, 'Re-import does not touch archived files, including events without a UID');
+  text = calendar(vevent('[AST 441] Changed title', weekly, 'local-series'));
+  await controller.add('https://example.test/second-feed', later.id);
+  assert.equal(state.items.filter(i => i.calendarImport?.uid === 'local-series').length, 2);
+  assert.equal(state.items.some(i => i.calendar?.uid === 'local-series'), false);
+  assert.equal(edited.doneAt, '2026-11-20');
+
+  // An older file import may have only the absolute start, which can fall on
+  // a different day from the feed's recurrence slot in its source time zone.
+  C.restoreClass(state, other.id);
+  const older = vevent('Lecture across midnight', [
+    'DTSTART;TZID=Etc/GMT+8:20261116T200000', 'RRULE:FREQ=WEEKLY;COUNT=2',
+  ], 'older-file');
+  text = calendar(older);
+  await controller.importFile(other.id);
+  for (const item of state.items.filter(i => i.calendarImport?.uid === 'older-file')) delete item.calendarImport.feedOccurrence;
+  C.archiveClasses(state, other.id, '2026-11-21');
+  await controller.add('https://example.test/across-midnight', later.id);
+  assert.equal(state.items.filter(i => i.calendarImport?.uid === 'older-file').length, 2);
+  assert.equal(state.items.some(i => i.calendar?.uid === 'older-file'), false);
+
+  controller.remove(auto.id);
+  C.restoreClass(state, 'old');
+  const reloaded = C.normalize(JSON.parse(JSON.stringify(C.serialize(state))));
+  assert.equal(reloaded.items.filter(i => i.calendar?.uid === 'series').length, 2,
+    'Archived provenance survives unsubscribing, restoring and reopening');
+}
+
 async function testIncompleteFeedKeepsItems() {
   const state = C.normalize({ classes: [{ id: 'a', name: 'A' }], items: [] });
   let text = calendar(vevent('Lecture', weekly));
@@ -379,6 +550,8 @@ async function main() {
   await testDeletedOccurrences();
   await testDeletedClass();
   await testFileImportDeduplication();
+  await testArchivedCalendars();
+  await testArchivedAutoAndFileOwnership();
   await testUnchangedSync();
   await testRemovedUpstream();
   await testSyncWhileEditing();

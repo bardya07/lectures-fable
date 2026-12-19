@@ -48,6 +48,7 @@ extension AppDelegate: WKScriptMessageHandlerWithReply {
             page.redoLabel = text("redoLabel")
             page.textFocused = body["text"] as? Bool ?? false
             page.modal = body["modal"] as? Bool ?? false
+            page.hasActiveClasses = body["hasActiveClasses"] as? Bool ?? false
             let appearance = text("theme")
             if ["system", "dark", "light"].contains(appearance), appearance != theme {
                 theme = appearance
@@ -90,6 +91,13 @@ extension AppDelegate: WKScriptMessageHandlerWithReply {
         case "backUpBeforeImport":
             do { try store.backUpBeforeImport(); replyHandler(true, nil) }
             catch { replyHandler(nil, error.localizedDescription) }
+
+        case "reset":
+            do {
+                try store.reset(text("json"), current: text("current"))
+                saveSucceeded()
+                replyHandler(true, nil)
+            } catch { replyHandler(nil, error.localizedDescription) }
 
         case "calendarFetch":
             fetchCalendar(text("url"), reply: replyHandler)

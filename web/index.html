@@ -90,6 +90,34 @@
   </form>
 </dialog>
 
+<dialog id="archived-dlg" class="report-dialog" aria-labelledby="archived-title">
+  <h2 id="archived-title">Archived Classes</h2>
+  <div id="archived-list" class="dialog-scroll"></div>
+  <footer><span class="grow"></span><button type="button" id="archived-close" autofocus>Close</button></footer>
+</dialog>
+
+<dialog id="reset-dlg" class="report-dialog" aria-labelledby="reset-title" aria-describedby="reset-description">
+  <h2 id="reset-title">Reset Grod</h2>
+  <form id="reset-form" autocomplete="off">
+    <p id="reset-description"></p>
+    <label class="field"><span>Type “reset” to continue</span><input id="reset-word" spellcheck="false" autocapitalize="off"></label>
+    <p id="reset-error" role="alert" hidden></p>
+    <footer>
+      <button type="button" id="reset-archive">Archive All Classes Instead</button>
+      <span class="grow"></span>
+      <button type="button" id="reset-cancel" class="primary" autofocus>Cancel</button>
+      <button type="submit" id="reset-submit" class="danger" disabled>Reset Grod</button>
+    </footer>
+  </form>
+</dialog>
+
+<dialog id="stats-dlg" class="report-dialog" aria-labelledby="stats-title">
+  <h2 id="stats-title">Stats</h2>
+  <label class="field"><span>Scope</span><select id="stats-scope" autofocus></select></label>
+  <div id="stats-body" class="dialog-scroll"></div>
+  <footer><span class="grow"></span><button type="button" id="stats-close">Close</button></footer>
+</dialog>
+
 <script src="core.js"></script>
 <script src="calendar.js"></script>
 <script src="app.js"></script>

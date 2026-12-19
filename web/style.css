@@ -650,6 +650,30 @@ dialog .weekdays button[aria-pressed="true"] { background: var(--fg); }
 #calendar-unmatched .with-btn { align-items: center; }
 #calendar-unmatched select { flex: 1; }
 
+/* ------------------------------------------------------------ archive, reset and stats */
+.report-dialog { width: 530px; }
+.report-dialog[open] { display: flex; flex-direction: column; }
+.report-dialog h2 { margin: 0 0 12px; font-size: 15px; }
+.report-dialog h3 { margin: 12px 0 6px; font-size: 12px; }
+.report-dialog p { margin: 0 0 12px; color: var(--fg-2); }
+.report-dialog .dialog-scroll { min-height: 0; overflow: auto; padding: 4px; margin: -4px; }
+.report-dialog .calendar-info { overflow-wrap: anywhere; }
+.report-dialog .calendar-row button:hover { background: var(--hover); }
+.report-dialog button:disabled { opacity: .5; }
+#reset-error { color: var(--late); }
+#stats-body dl { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px 14px; margin: 6px 0 12px; }
+#stats-body dd { margin: 0; text-align: right; }
+#stats-body table { table-layout: fixed; width: 100%; border-collapse: collapse; font-size: 12px; }
+#stats-body th, #stats-body td { padding: 5px 0; border-bottom: 1px solid var(--line-2); text-align: right; }
+#stats-body th:first-child { width: 48%; padding-right: 8px; text-align: left; overflow-wrap: anywhere; }
+#stats-body th[scope="row"] { font-weight: 400; }
+#stats-body .timing-note { margin: 10px 0 0; font-size: 11px; }
+.tick-chart { list-style: none; display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: 4px; margin: 0; padding: 0; }
+.tick-chart li { min-width: 0; color: var(--fg-2); text-align: center; font-size: 10px; }
+.tick-bar { display: block; position: relative; height: 38px; border-bottom: 1px solid var(--line-2); margin-bottom: 3px; }
+.tick-bar::before { content: ''; position: absolute; inset: auto 3px 0; height: var(--bar-height); background: var(--accent); border-radius: 3px 3px 0 0; }
+.visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+
 @media (prefers-reduced-motion: reduce) {
   .chip { transition: none; }
   .chip.pulse { animation: none; outline: 2px solid var(--fg); outline-offset: 2px; }

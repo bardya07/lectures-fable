@@ -2,7 +2,7 @@ import AppKit
 import WebKit
 
 /// Support for tests/run.sh. When LECTURES_FABLE_SELFTEST names a script, the app runs it
-/// inside the real page with the window parked off-screen. Panels, alerts and link opening are
+/// inside the real page with a faint, non-interactive window. Panels, alerts and link opening are
 /// replaced by recorded stand-ins, and the script gets a few extra `test.*` bridge calls.
 @MainActor
 final class SelfTest {
@@ -36,19 +36,25 @@ final class SelfTest {
         switch op {
         case "test.snapshot":
             let name = (body["name"] as? String ?? "snapshot") + ".png"
-            app.webView.takeSnapshot(with: nil) { image, error in
+            app.webView.takeSnapshot(with: nil) { image, _ in
                 guard let image, let png = SelfTest.png(image), let out = Launch.outputDirectory else {
                     reply(false, nil)
                     return
                 }
-                try? png.write(to: out.appendingPathComponent(name))
-                reply(true, nil)
+                do {
+                    try png.write(to: out.appendingPathComponent(name))
+                    reply(true, nil)
+                } catch {
+                    reply(false, nil)
+                }
             }
 
         case "test.resize":
             let width = body["width"] as? Double ?? 1280
             let height = body["height"] as? Double ?? 760
-            app.window.setFrame(NSRect(x: -30000, y: -30000, width: width, height: height), display: true)
+            var frame = app.window.frame
+            frame.size = NSSize(width: width, height: height)
+            app.window.setFrame(frame, display: true)
             reply(true, nil)
 
         case "test.menu":

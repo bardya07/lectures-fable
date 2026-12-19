@@ -7,6 +7,64 @@
   const entryFields = [...fields, 'includeNotice'];
   const recurrenceWarning = 'Some calendar events use unsupported recurrence rules.';
 
+  const archiveIds = state => new Set(state.classes.filter(c => c.archivedAt).map(c => c.id));
+  const pendingEntries = state => [...(state.calendarUnmatched || []), ...(state.calendarSkipped || [])];
+  const sourceOf = item => item.calendar || item.calendarOrigin;
+
+  function archivedMatch(state, title) {
+    return C.matchCalendarClass(title, state.classes.filter(c => c.archivedAt), true);
+  }
+
+  function pendingIsArchived(state, entry, ids, feed = state.calendars?.find(f => f.id === entry.feedId)) {
+    return ids.has(feed?.classId) || ids.has(entry.classId) ||
+      (!entry.classId && !C.calendarClass(state.classes, feed || entry, entry.title) && !!archivedMatch(state, entry.title));
+  }
+
+  function pausedFeed(state, feed, ids) {
+    return feed.classId ? ids.has(feed.classId) : !C.activeClasses(state).length;
+  }
+
+  function occurrenceDays(occurrence) {
+    if (!occurrence) return [];
+    const written = occurrence.slice(0, 10);
+    if (!occurrence.endsWith('Z')) return [written];
+    const date = new Date(occurrence);
+    if (isNaN(date)) return [written];
+    const local = [date.getFullYear(), date.getMonth() + 1, date.getDate()]
+      .map((value, i) => String(value).padStart(i ? 2 : 4, '0')).join('-');
+    return [written, local];
+  }
+
+  // File imports identify timed occurrences more precisely than subscriptions.
+  function sameOccurrence(a, b) {
+    if (!a.start && !b.start) return key(a) === key(b);
+    if (a.start && b.start) return key(a) === key(b);
+    const [file, feed] = a.start ? [a, b] : [b, a];
+    if (file.feedOccurrence !== undefined) return file.feedOccurrence === (feed.occurrence || '');
+    if (feed.sourceStart && file.occurrence === feed.sourceStart) return true;
+    if (!feed.occurrence) return file.occurrence === file.start;
+    return occurrenceDays(file.occurrence).includes(feed.occurrence);
+  }
+
+  function archivedOccurrences(state, ids) {
+    if (!ids.size) return () => false;
+    const sources = new Map();
+    function add(source) {
+      if (!source?.uid) return;
+      if (!sources.has(source.uid)) sources.set(source.uid, []);
+      sources.get(source.uid).push(source);
+    }
+    for (const item of state.items) {
+      if (!ids.has(item.classId)) continue;
+      add(sourceOf(item));
+      add(item.calendarImport);
+    }
+    for (const entry of pendingEntries(state)) {
+      if (pendingIsArchived(state, entry, ids)) add(entry.calendarImport || entry);
+    }
+    return event => (sources.get(event.uid) || []).some(source => sameOccurrence(source, event));
+  }
+
   function editedFields(item) {
     return new Set([...(item.calendar.edited || []),
       ...fields.filter(field => field !== 'type' && item[field] !== item.calendar.original[field])]);
@@ -25,13 +83,16 @@
   }
 
   function reconcile(state, feed, events, unsupported = new Set()) {
+    const ids = archiveIds(state);
+    if (ids.has(feed.classId)) return;
     const sameFeed = e => e.feedId === feed.id;
-    const canReconcile = e => sameFeed(e) && !unsupported.has(e.uid);
+    const canReconcile = e => sameFeed(e) && !unsupported.has(e.uid) && !pendingIsArchived(state, e, ids, feed);
+    const ownedByArchive = archivedOccurrences(state, ids);
     const existing = new Map();
     const seen = new Set((state.calendarTombstones || []).filter(sameFeed).map(key));
     for (const item of state.items) {
       if (item.calendarOrigin && sameFeed(item.calendarOrigin)) seen.add(key(item.calendarOrigin));
-      if (!item.calendar || !sameFeed(item.calendar)) continue;
+      if (ids.has(item.classId) || !item.calendar || !sameFeed(item.calendar)) continue;
       const k = key(item.calendar);
       if (!existing.has(k) || item.done || editedFields(item).size) existing.set(k, item);
     }
@@ -40,12 +101,14 @@
     const unmatched = [], skipped = [];
     for (const event of events) {
       const k = key(event);
-      if (seen.has(k) || unsupported.has(event.uid)) continue;
+      if (seen.has(k) || unsupported.has(event.uid) || ownedByArchive(event)) continue;
       seen.add(k);
       const item = existing.get(k);
       const edited = item ? editedFields(item) : new Set();
-      const classId = C.calendarClass(state.classes, feed, event.title) ||
-        (item && state.classes.some(c => c.id === item.classId) ? item.classId : null);
+      const owner = item && C.activeClass(state, item.classId);
+      const classes = owner && !feed.classId ? [owner, ...state.classes.filter(c => c !== owner)] : state.classes;
+      const classId = C.calendarClass(classes, feed, event.title) || owner?.id;
+      if (!classId && archivedMatch(state, event.title)) continue;
       const type = event.type || C.calendarType(event);
       const incoming = { classId, type: type === 'skip' ? 'lecture' : type, title: event.title, date: event.date, link: event.link || '' };
       const entry = Object.assign({ feedId: feed.id, uid: event.uid, occurrence: event.occurrence || '' }, incoming);
@@ -74,7 +137,8 @@
       }
     }
     state.items = state.items.filter(item => {
-      if (!item.calendar || !canReconcile(item.calendar) || kept.has(item)) return true;
+      if (ids.has(item.classId) || !item.calendar || !sameFeed(item.calendar) || unsupported.has(item.calendar.uid) ||
+          ownedByArchive(item.calendar) || kept.has(item)) return true;
       if (item.done || item.calendar.includeNotice || editedFields(item).size) {
         if (!seen.has(key(item.calendar))) {
           const { feedId, uid, occurrence } = item.calendar;
@@ -96,9 +160,14 @@
   }
 
   function assign(state, classId) {
-    if (!state.classes.some(c => c.id === classId)) throw new Error('Choose a class.');
-    for (const event of state.calendarUnmatched || []) state.items.push(importedItem(event, classId, true));
-    state.calendarUnmatched = [];
+    if (!C.activeClass(state, classId)) throw new Error('Choose a class.');
+    const ids = archiveIds(state);
+    const ownedByArchive = archivedOccurrences(state, ids);
+    state.calendarUnmatched = (state.calendarUnmatched || []).filter(event => {
+      if (pendingIsArchived(state, event, ids) || ownedByArchive(event.calendarImport || event)) return true;
+      state.items.push(importedItem(event, classId, true));
+      return false;
+    });
   }
 
   function importNotice(state, feedId, uid, occurrence) {
@@ -106,7 +175,10 @@
     const index = typeof feedId === 'object' ? skipped.indexOf(feedId) :
       skipped.findIndex(e => e.feedId === feedId && e.uid === uid && e.occurrence === occurrence);
     if (index < 0) return;
-    const [event] = skipped.splice(index, 1);
+    const event = skipped[index];
+    const ids = archiveIds(state);
+    if (pendingIsArchived(state, event, ids) || archivedOccurrences(state, ids)(event.calendarImport || event)) return;
+    skipped.splice(index, 1);
     const feed = state.calendars.find(f => f.id === event.feedId) || event;
     const classId = C.calendarClass(state.classes, feed, event.title);
     event.includeNotice = true;
@@ -121,6 +193,14 @@
     const identities = new Set(), details = new Set(), withoutUID = new Set();
     const legacy = new Map();
     const selected = { classId: selectedClass };
+    const ids = archiveIds(state);
+    const ownedByArchive = archivedOccurrences(state, ids);
+    const archivedDetails = new Set();
+    const tombstones = new Map();
+    for (const source of state.calendarTombstones || []) {
+      if (!tombstones.has(source.uid)) tombstones.set(source.uid, []);
+      tombstones.get(source.uid).push(source);
+    }
     function remember(source, assignedClass) {
       if (source.uid) identities.add(key(source));
       const classes = !source.classId && assignedClass ? ['', assignedClass] : [source.classId];
@@ -134,6 +214,9 @@
       if (entry.feedId || entry.calendar || entry.calendarOrigin) continue;
       if (entry.calendarImport) {
         remember(entry.calendarImport, entry.classId);
+        if (ids.has(entry.classId) && !entry.calendarImport.uid) {
+          archivedDetails.add(JSON.stringify([entry.calendarImport.title, entry.calendarImport.start]));
+        }
       } else {
         // Older file imports only stored the display date. Use each legacy row at most once.
         const k = detailsKey(entry.classId || '', entry.title, entry.date);
@@ -144,10 +227,19 @@
     for (const event of events) {
       const { uid, title, date, start, occurrence } = event;
       const classId = C.calendarClass(state.classes, selected, title) || '';
-      const source = { uid, occurrence, classId, title, start };
+      const source = { uid, occurrence, classId, title, start, feedOccurrence: event.feedOccurrence };
       const matching = detailsKey(classId, title, start);
-      if (uid ? identities.has(key(source)) || withoutUID.has(matching) : details.has(matching)) {
+      const archivedClass = archivedMatch(state, title);
+      const previousClass = archivedClass || archivedMatch(state, C.activeClass(state, classId)?.name);
+      const legacyArchived = previousClass && legacy.has(detailsKey(previousClass, title, date));
+      if (ownedByArchive(source) || archivedDetails.has(JSON.stringify([title, start])) || legacyArchived ||
+          (tombstones.get(uid) || []).some(deleted => sameOccurrence(deleted, source)) ||
+          (uid ? identities.has(key(source)) || withoutUID.has(matching) : details.has(matching))) {
         summary.alreadyPresent++;
+        continue;
+      }
+      if (!classId && (archivedClass || ids.has(selectedClass))) {
+        summary.skipped++;
         continue;
       }
 
@@ -196,9 +288,10 @@
   }
 
   function createController(api) {
-    const syncing = new WeakSet();
+    const syncing = new WeakMap();
     const errors = new WeakMap();
     const adding = new Set();
+    let revision = 0;
     const state = () => api.state();
     const refresh = () => { if (root.App && root.App.refreshCalendars) root.App.refreshCalendars(); };
     const change = (label, apply) => {
@@ -215,18 +308,21 @@
     async function fetchEvents(url) {
       const result = await api.call('calendarFetch', { url });
       if (result && result.error) throw new Error(result.error);
-      return parseEvents(result && result.text);
+      return parseEvents(result && result.text, { sync: true });
     }
     async function sync(id) {
       const feed = state().calendars.find(f => f.id === id);
-      if (!feed || syncing.has(feed)) return;
-      syncing.add(feed);
+      if (!feed || api.isPaused?.() || pausedFeed(state(), feed, archiveIds(state())) || syncing.get(feed)?.revision === revision) return;
+      const request = { revision };
+      const current = () => request.revision === revision && state().calendars.includes(feed) && !api.isPaused?.();
+      syncing.set(feed, request);
       errors.delete(feed);
       refresh();
       try {
         const { events, unsupported } = await fetchEvents(calendarURL(feed.url));
+        if (!current()) return;
         if (api.finishEditing) await api.finishEditing();
-        if (!state().calendars.includes(feed)) return;
+        if (!current() || pausedFeed(state(), feed, archiveIds(state()))) return;
         const before = api.snapshot();
         reconcile(state(), feed, events, unsupported);
         const changedItems = api.snapshot() !== before;
@@ -235,22 +331,32 @@
         if (changedItems) api.changed(before, 'Sync Calendar');
         else if (!unsupported.size && api.persist) api.persist();
       } catch (error) {
-        if (state().calendars.includes(feed)) errors.set(feed, error.message || 'Calendar sync failed.');
+        if (current()) errors.set(feed, error.message || 'Calendar sync failed.');
       } finally {
-        syncing.delete(feed);
+        if (syncing.get(feed) === request) syncing.delete(feed);
         refresh();
       }
     }
     async function syncAll() {
+      const started = revision;
       for (const feed of state().calendars.slice()) {
+        if (started !== revision || api.isPaused?.()) break;
         if (state().calendars.includes(feed)) await sync(feed.id);
       }
     }
     return {
-      list: () => ({
-        feeds: state().calendars.map(feed => Object.assign({}, feed, { error: errors.get(feed), syncing: syncing.has(feed) })),
-        unmatched: state().calendarUnmatched.length, skipped: state().calendarSkipped,
-      }),
+      invalidate() { revision++; },
+      list() {
+        const ids = archiveIds(state());
+        const ownedByArchive = archivedOccurrences(state(), ids);
+        const visible = e => !pendingIsArchived(state(), e, ids) && !ownedByArchive(e.calendarImport || e);
+        return {
+          feeds: state().calendars.map(feed => ({ ...feed, error: errors.get(feed),
+            paused: pausedFeed(state(), feed, ids), syncing: syncing.get(feed)?.revision === revision })),
+          unmatched: state().calendarUnmatched.filter(visible).length,
+          skipped: state().calendarSkipped.filter(visible),
+        };
+      },
       async add(raw, classId) {
         const url = calendarURL(raw);
         const feeds = state().calendars;
@@ -259,10 +365,12 @@
         });
         if (duplicate || adding.has(url)) throw new Error('Calendar already added.');
         adding.add(url);
+        const started = revision;
         try {
           const { events, unsupported } = await fetchEvents(url);
           if (state().calendars !== feeds) throw new Error('Calendar list changed. Try again.');
-          if (classId && !state().classes.some(c => c.id === classId)) throw new Error('Choose a class.');
+          if (started !== revision || api.isPaused?.()) return;
+          if (classId && !C.activeClass(state(), classId)) throw new Error('Choose a class.');
           const feed = { id: C.uid(), url, classId: classId || '', lastSynced: new Date().toISOString() };
           if (unsupported.size) errors.set(feed, recurrenceWarning);
           change('Add Calendar', state => {
@@ -285,6 +393,7 @@
           state.calendarTombstones = (state.calendarTombstones || []).filter(e => e.feedId !== id);
           // Keep imported items as ordinary items after unsubscribing.
           for (const item of state.items) {
+            if (!C.activeClass(state, item.classId)) continue;
             if (item.calendar?.feedId === id) delete item.calendar;
             if (item.calendarOrigin?.feedId === id) delete item.calendarOrigin;
           }
@@ -296,12 +405,14 @@
       },
       async importFile(classId) {
         const feeds = state().calendars;
+        const started = revision;
         const file = await api.call('calendarImport');
         if (!file) return;
+        if (started !== revision || api.isPaused?.()) return;
         if (file.error) throw new Error(file.error);
         const { events, unsupported } = parseEvents(file.text, { fileImport: true });
         if (state().calendars !== feeds) throw new Error('Calendar list changed. Try again.');
-        if (classId && !state().classes.some(c => c.id === classId)) throw new Error('Choose a class.');
+        if (classId && !C.activeClass(state(), classId)) throw new Error('Choose a class.');
         const summary = change('Import Calendar', state => importEvents(state, events, classId));
         return { ...summary, warning: unsupported.size ? recurrenceWarning : '' };
       },
