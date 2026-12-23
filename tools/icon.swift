@@ -1,8 +1,11 @@
 import AppKit
 
 // Draws the app icon and writes an .icns file (argument 1).
-// The picture is the app in miniature: rows of lecture pills, done, behind and still to come,
-// split by the "today" line.
+// The capital G is built from the app's lecture pills, with an amber crossbar.
+
+func srgb(_ red: CGFloat, _ green: CGFloat, _ blue: CGFloat) -> NSColor {
+    NSColor(srgbRed: red / 255, green: green / 255, blue: blue / 255, alpha: 1)
+}
 
 func draw(in size: CGFloat) {
     let s = size / 1024
@@ -20,39 +23,37 @@ func draw(in size: CGFloat) {
     body.fill()
     NSGraphicsContext.restoreGraphicsState()
 
-    NSGradient(starting: NSColor(srgbRed: 0.15, green: 0.16, blue: 0.19, alpha: 1),
-               ending: NSColor(srgbRed: 0.06, green: 0.065, blue: 0.075, alpha: 1))!.draw(in: body, angle: -90)
+    NSGradient(starting: srgb(32, 34, 40), ending: srgb(17, 18, 22))!.draw(in: body, angle: -90)
 
-    let amber = NSColor(srgbRed: 0.96, green: 0.69, blue: 0.25, alpha: 1)
-    let done = NSColor.white.withAlphaComponent(0.14)
-    let future = NSColor.white.withAlphaComponent(0.42)
-    // 0 = done, 1 = behind, 2 = still to come
-    let rows: [[Int]] = [[0, 0, 1, 2, 2], [0, 1, 1, 2, 2], [0, 0, 0, 2, 2]]
-    let width: CGFloat = 120, height: CGFloat = 86, gap: CGFloat = 26, left: CGFloat = 160
+    let topLeftCenter = NSPoint(x: 326, y: 760)
+    let pitch: CGFloat = 124
+    let thickness: CGFloat = size <= 32 ? 112 : 100
+    let radius = thickness / 2
 
-    for (r, row) in rows.enumerated() {
-        let y = 662 - CGFloat(r) * 150 - height / 2
-        for (i, state) in row.enumerated() {
-            var x = left + CGFloat(i) * (width + gap)
-            if i >= 3 { x += 14 } else { x -= 14 }
-            let pill = NSBezierPath(roundedRect: NSRect(x: x, y: y, width: width, height: height), xRadius: height / 2, yRadius: height / 2)
-            switch state {
-            case 0: done.setFill(); pill.fill()
-            case 1: amber.setFill(); pill.fill()
-            default:
-                let inset = NSBezierPath(roundedRect: NSRect(x: x + 4, y: y + 4, width: width - 8, height: height - 8),
-                                         xRadius: height / 2 - 4, yRadius: height / 2 - 4)
-                inset.lineWidth = 8
-                inset.setLineDash([20, 15], count: 2, phase: 0)
-                future.setStroke()
-                inset.stroke()
-            }
-        }
+    // At 32 px, put the gaps above and below the dot near pixel centers.
+    if size == 32 {
+        let dotY = (topLeftCenter.y - 3 * pitch) * s
+        ctx.translateBy(x: 0, y: (floor(dotY) + 0.5 - dotY) / s)
     }
 
-    let lineX = left + 3 * (width + gap) - gap / 2
-    NSColor.white.withAlphaComponent(0.75).setFill()
-    NSBezierPath(roundedRect: NSRect(x: lineX - 4, y: 232, width: 8, height: 560), xRadius: 4, yRadius: 4).fill()
+    func fillPill(column: Int, row: Int, columns: Int = 1, rows: Int = 1) {
+        let rect = NSRect(
+            x: topLeftCenter.x + CGFloat(column) * pitch - radius,
+            y: topLeftCenter.y - CGFloat(row + rows - 1) * pitch - radius,
+            width: CGFloat(columns - 1) * pitch + thickness,
+            height: CGFloat(rows - 1) * pitch + thickness
+        )
+        NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius).fill()
+    }
+
+    srgb(242, 242, 245).setFill()
+    fillPill(column: 1, row: 0, columns: 3)
+    fillPill(column: 0, row: 1, rows: 3)
+    fillPill(column: 3, row: 3)
+    fillPill(column: 1, row: 4, columns: 3)
+
+    srgb(245, 176, 65).setFill()
+    fillPill(column: 2, row: 2, columns: 2)
 }
 
 func png(_ pixels: Int) -> Data {
